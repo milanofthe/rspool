@@ -126,7 +126,7 @@ impl Shared {
 
     fn work(&self, k: usize) {
         WORKER.with(|w| w.set(Some((self as *const Shared, k))));
-        let mut since = std::time::Instant::now();
+        let mut since = rsprobe::Instant::now();
         let mut idle = 0u32;
         self.spinning.fetch_add(1, SeqCst);
         loop {
@@ -138,7 +138,7 @@ impl Shared {
                 // SAFETY: a queued job's section waits for it.
                 unsafe { job.execute() };
                 self.spinning.fetch_add(1, SeqCst);
-                since = std::time::Instant::now();
+                since = rsprobe::Instant::now();
                 continue;
             }
             if since.elapsed() < self.spin {
@@ -159,7 +159,7 @@ impl Shared {
             self.sleepers.fetch_sub(1, SeqCst);
             self.spinning.fetch_add(1, SeqCst);
             drop(g);
-            since = std::time::Instant::now();
+            since = rsprobe::Instant::now();
         }
     }
 }
@@ -359,7 +359,7 @@ impl Pool for Workers {
         job.take();
         let mut wait_start_if_recorded = None;
         rsprobe::time!(DEBUG, "wait", {
-            wait_start_if_recorded = Some(crate::clock::Instant::now());
+            wait_start_if_recorded = Some(rsprobe::Instant::now());
             0
         });
         debug_assert!(job.next.load(SeqCst) >= n, "a piece is left for a helper");

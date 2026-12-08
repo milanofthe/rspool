@@ -46,7 +46,8 @@
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
-mod clock;
+#[cfg(feature = "rayon")]
+pub mod background;
 pub mod constants;
 mod dispatch;
 mod pool;
@@ -56,7 +57,6 @@ mod rate;
 pub mod rayon;
 mod workers;
 
-pub use clock::Instant;
 pub use constants::{GAIN, SPIN};
 pub use dispatch::Dispatch;
 use pool::Once;
