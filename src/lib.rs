@@ -58,7 +58,7 @@ pub mod rayon;
 mod workers;
 
 pub use constants::{GAIN, SPIN};
-pub use dispatch::Dispatch;
+pub use dispatch::{kept, Dispatch};
 use pool::Once;
 pub use pool::{Piece, Pool, Serial, Spawn, Task};
 pub use ranges::{chunks_mut, map, map_init, map_owned, ranges, ranges_init, Disjoint};
