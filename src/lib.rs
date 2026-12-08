@@ -30,6 +30,9 @@
 //! Every result is the same however a section runs: no piece's arithmetic
 //! may depend on how its pieces are scheduled or how many threads run them.
 //!
+//! A process whose calls each lend one pool (the bindings of a library for
+//! an interpreter) holds it with [`hold`] and lends [`held`].
+//!
 //! Where nothing is lent, sections run serially ([`width`], [`Here`] and
 //! the rest of the crate root), or on the current rayon pool for code that
 //! asks for that ([`rayon`], feature `rayon`).
@@ -50,6 +53,7 @@ use std::sync::Arc;
 pub mod background;
 pub mod constants;
 mod dispatch;
+mod held;
 mod here;
 mod pool;
 mod ranges;
@@ -60,6 +64,7 @@ mod workers;
 
 pub use constants::{GAIN, SPIN};
 pub use dispatch::{kept, Dispatch};
+pub use held::{held, hold};
 pub use here::{enter, join, scope};
 use pool::Once;
 pub use pool::{Piece, Pool, Serial, Spawn, Task};
