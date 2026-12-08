@@ -50,6 +50,7 @@ use std::sync::Arc;
 pub mod background;
 pub mod constants;
 mod dispatch;
+mod here;
 mod pool;
 mod ranges;
 mod rate;
@@ -59,6 +60,7 @@ mod workers;
 
 pub use constants::{GAIN, SPIN};
 pub use dispatch::{kept, Dispatch};
+pub use here::{enter, join, scope};
 use pool::Once;
 pub use pool::{Piece, Pool, Serial, Spawn, Task};
 pub use ranges::{chunks_mut, map, map_init, map_owned, ranges, ranges_init, Disjoint};
