@@ -38,5 +38,9 @@ fn queued_jobs_do_not_nest() {
     }
     drain();
     assert_eq!(done.load(Ordering::Relaxed), QUEUED_JOBS);
-    assert_eq!(deepest.load(Ordering::Relaxed), 1, "jobs nested on one thread's stack");
+    assert_eq!(
+        deepest.load(Ordering::Relaxed),
+        1,
+        "jobs nested on one thread's stack"
+    );
 }

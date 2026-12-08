@@ -46,13 +46,13 @@
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
+#[cfg(feature = "rayon")]
+pub mod background;
 pub mod constants;
 mod dispatch;
 mod pool;
 mod ranges;
 mod rate;
-#[cfg(feature = "rayon")]
-pub mod background;
 #[cfg(feature = "rayon")]
 pub mod rayon;
 mod workers;
