@@ -20,7 +20,6 @@ thread_local! {
 
 static MEASURED: std::sync::Mutex<Vec<(usize, bool, Dispatch)>> = std::sync::Mutex::new(Vec::new());
 
-
 impl Place for Rayon {
     fn threads() -> usize {
         crate::CURRENT
