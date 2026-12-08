@@ -20,23 +20,6 @@ thread_local! {
 
 static MEASURED: std::sync::Mutex<Vec<(usize, bool, Dispatch)>> = std::sync::Mutex::new(Vec::new());
 
-static KEPT: std::sync::Mutex<Vec<(bool, usize, Dispatch)>> = std::sync::Mutex::new(Vec::new());
-
-/// [`Dispatch::free`] (`free`) or [`Dispatch::assumed`] on `threads`
-/// threads, made once.
-pub fn kept(free: bool, threads: usize) -> Dispatch {
-    let mut k = lock_ignoring_poison(&KEPT);
-    if let Some(e) = k.iter().find(|e| e.0 == free && e.1 == threads) {
-        return e.2.clone();
-    }
-    let d = if free {
-        Dispatch::free(threads)
-    } else {
-        Dispatch::assumed(threads)
-    };
-    k.push((free, threads, d.clone()));
-    d
-}
 
 impl Place for Rayon {
     fn threads() -> usize {
@@ -111,7 +94,7 @@ fn with_rayon<R>(threads: usize, f: impl FnOnce(&Dispatch) -> R) -> R {
     }
     RAYON.with(|c| match &*c.borrow() {
         Some((t, i, d)) if *t == threads && *i == inside => f(d),
-        _ => f(&kept(false, threads)),
+        _ => f(&crate::kept(false, threads)),
     })
 }
 
@@ -168,7 +151,7 @@ pub fn width_on(threads: usize, work: f64, pieces: usize) -> usize {
     if current().is_some() || ::rayon::current_num_threads() == threads {
         return width(work, pieces).min(threads);
     }
-    let there = found(threads, true).unwrap_or_else(|| kept(false, threads));
+    let there = found(threads, true).unwrap_or_else(|| crate::kept(false, threads));
     there.width_after(work, pieces, there.cost(2)).min(threads)
 }
 
@@ -208,7 +191,7 @@ fn rayon_pieces(n: usize, k: usize, inner: usize, f: &Piece<'_>) {
 pub fn pool_dispatch() -> Dispatch {
     let threads = ::rayon::current_num_threads();
     if threads < 2 {
-        return kept(true, 1);
+        return crate::kept(true, 1);
     }
     with_rayon(threads, Dispatch::clone)
 }

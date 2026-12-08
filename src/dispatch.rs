@@ -229,3 +229,21 @@ impl Dispatch {
         Dispatch::new(cost)
     }
 }
+
+static KEPT: std::sync::Mutex<Vec<(bool, usize, Dispatch)>> = std::sync::Mutex::new(Vec::new());
+
+/// [`Dispatch::free`] (`free`) or [`Dispatch::assumed`] on `threads`
+/// threads, made once.
+pub fn kept(free: bool, threads: usize) -> Dispatch {
+    let mut k = crate::lock_ignoring_poison(&KEPT);
+    if let Some(e) = k.iter().find(|e| e.0 == free && e.1 == threads) {
+        return e.2.clone();
+    }
+    let d = if free {
+        Dispatch::free(threads)
+    } else {
+        Dispatch::assumed(threads)
+    };
+    k.push((free, threads, d.clone()));
+    d
+}
