@@ -191,18 +191,18 @@ impl Dispatch {
             .collect();
         let busy = std::time::Duration::from_nanos(CALIBRATION_PIECE_NS);
         let piece = |i: usize| {
-            let t = crate::clock::Instant::now();
+            let t = rsprobe::Instant::now();
             for l in &lines[i * CALIBRATION_LINES..(i + 1) * CALIBRATION_LINES] {
                 l.0.fetch_add(1, Relaxed);
             }
-            while !crate::clock::INERT && t.elapsed() < busy {
+            while !cfg!(target_arch = "wasm32") && t.elapsed() < busy {
                 std::hint::spin_loop();
             }
         };
         let median = |f: &dyn Fn()| {
             let mut t: Vec<f64> = (0..CALIBRATION_ROUNDS)
                 .map(|_| {
-                    let s = crate::clock::Instant::now();
+                    let s = rsprobe::Instant::now();
                     f();
                     s.elapsed().as_nanos() as f64
                 })
