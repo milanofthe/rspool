@@ -12,7 +12,7 @@ categories = ["concurrency"]
 [dependencies]
 # Carries the caller's scope into the tasks and counts the sections; records
 # only in a binary that enables `rsprobe/on`.
-rsprobe = { git = "https://github.com/milanofthe/rsprobe", rev = "ac2e3e9", version = "0.1.0" }
+rsprobe = { git = "https://github.com/milanofthe/rsprobe", rev = "2d1266b", version = "0.1.0" }
 
 [lints.clippy]
 too_many_arguments = "allow"
