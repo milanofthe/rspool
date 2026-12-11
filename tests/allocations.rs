@@ -6,7 +6,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::Arc;
 
-use rspool::{Here, Pool, Rate, Work, Workers};
+use rspool::{Pool, Rate, Work, Workers};
 
 thread_local!(static ALLOCS: Cell<usize> = const { Cell::new(0) });
 
@@ -43,29 +43,12 @@ fn deciding_a_section_allocates_nothing() {
     let r = Rate::new(1.0);
     let decide = |ops: f64| {
         let work = Work::of(ops, &r);
-        std::hint::black_box(work.go::<Here>(64));
+        std::hint::black_box(work.width(64));
     };
     assert_eq!(allocs(|| decide(1e3)), 0, "without a pool");
     let w: Arc<dyn Pool> = Arc::new(Workers::new(4).unwrap());
     rspool::install(w, || {
         assert_eq!(allocs(|| decide(1.0)), 0, "small work");
         assert_eq!(allocs(|| decide(1e3)), 0, "decided work");
-    });
-}
-
-#[cfg(feature = "rayon")]
-#[test]
-fn deciding_a_section_in_a_piece_of_an_unmeasured_rayon_pool_allocates_nothing() {
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(4)
-        .build()
-        .unwrap();
-    pool.install(|| {
-        rspool::rayon::run_width(2, 2, &|_| {
-            let decide = || {
-                std::hint::black_box(rspool::rayon::width(1e6, 64));
-            };
-            assert_eq!(allocs(decide), 0);
-        });
     });
 }

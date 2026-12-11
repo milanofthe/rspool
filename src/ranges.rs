@@ -11,10 +11,10 @@ use std::marker::PhantomData;
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-use crate::{Place, Work};
+use crate::Work;
 
 /// `f(state, range)` over ranges that cover `0..n` once, `work` all of
-/// them, at the place `P`: serially as one range where the work is not
+/// them: serially as one range where the work is not
 /// worth a second thread, else on as many threads as it is worth, each
 /// claiming the next range as it frees up. A thread's `state` is made by
 /// `init` when it claims its first range and goes with it to all of its
@@ -26,7 +26,7 @@ use crate::{Place, Work};
 /// single one. A caller whose code works on groups (the lanes of a SIMD
 /// pass, the entries of a block) passes the groups as items, not their
 /// members.
-pub fn ranges_init<P: Place, S>(
+pub fn ranges_init<S>(
     n: usize,
     work: Work<'_>,
     init: impl Fn() -> S + Sync,
@@ -36,15 +36,15 @@ pub fn ranges_init<P: Place, S>(
         return;
     }
     let time = work.time();
-    let k = P::width(time, n);
+    let k = crate::width(time, n);
     if k < 2 {
         f(&mut init(), 0..n);
         crate::counted(1);
         return;
     }
-    let len = n.div_ceil(P::with_dispatch(|d| d.ranges(time, n, k)));
+    let len = n.div_ceil(crate::with_dispatch(|d| d.ranges(time, n, k)));
     let next = AtomicUsize::new(0);
-    P::run_width(k, k, &|_| {
+    crate::run_width(k, k, &|_| {
         let mut state = None;
         loop {
             let start = next.fetch_add(len, Relaxed);
@@ -57,14 +57,14 @@ pub fn ranges_init<P: Place, S>(
 }
 
 /// [`ranges_init`] without a state.
-pub fn ranges<P: Place>(n: usize, work: Work<'_>, f: impl Fn(Range<usize>) + Sync) {
-    ranges_init::<P, ()>(n, work, || (), |_, r| f(r))
+pub fn ranges(n: usize, work: Work<'_>, f: impl Fn(Range<usize>) + Sync) {
+    ranges_init(n, work, || (), |_, r| f(r))
 }
 
 /// `f(i, part)` over consecutive parts of `v` that cover it once, `v` taken
 /// as items of `item` entries (the last one shorter): `part` holds whole
 /// items, the first of them item `i`; `work` all of them ([`ranges`]).
-pub fn chunks_mut<P: Place, T: Send>(
+pub fn chunks_mut<T: Send>(
     v: &mut [T],
     item: usize,
     work: Work<'_>,
@@ -72,7 +72,7 @@ pub fn chunks_mut<P: Place, T: Send>(
 ) {
     let (item, len) = (item.max(1), v.len());
     let v = Disjoint::new(v);
-    ranges::<P>(len.div_ceil(item), work, |r| {
+    ranges(len.div_ceil(item), work, |r| {
         // SAFETY: the ranges of a section are disjoint.
         let part = unsafe { v.range(r.start * item..(r.end * item).min(len)) };
         f(r.start, part)
@@ -81,7 +81,7 @@ pub fn chunks_mut<P: Place, T: Send>(
 
 /// `f(state, i)` for `i` in `0..n`, in order, `work` all of them; the
 /// states as in [`ranges_init`].
-pub fn map_init<P: Place, S, R: Send>(
+pub fn map_init<S, R: Send>(
     n: usize,
     work: Work<'_>,
     init: impl Fn() -> S + Sync,
@@ -89,7 +89,7 @@ pub fn map_init<P: Place, S, R: Send>(
 ) -> Vec<R> {
     let mut out = Vec::with_capacity(n);
     let slots = Disjoint::new(&mut out.spare_capacity_mut()[..n]);
-    ranges_init::<P, S>(n, work, init, |s, r| {
+    ranges_init(n, work, init, |s, r| {
         // SAFETY: the ranges of a section are disjoint.
         let part = unsafe { slots.range(r.clone()) };
         for (slot, i) in part.iter_mut().zip(r) {
@@ -102,8 +102,8 @@ pub fn map_init<P: Place, S, R: Send>(
 }
 
 /// [`map_init`] without a state.
-pub fn map<P: Place, R: Send>(n: usize, work: Work<'_>, f: impl Fn(usize) -> R + Sync) -> Vec<R> {
-    map_init::<P, (), R>(n, work, || (), |_, i| f(i))
+pub fn map<R: Send>(n: usize, work: Work<'_>, f: impl Fn(usize) -> R + Sync) -> Vec<R> {
+    map_init(n, work, || (), |_, i| f(i))
 }
 
 /// `f(item)` for every item of `items`, in their order, `work` all of them
@@ -111,7 +111,7 @@ pub fn map<P: Place, R: Send>(n: usize, work: Work<'_>, f: impl Fn(usize) -> R +
 /// caller as in [`map`]; the items not yet moved into `f` and the results
 /// made leak, the item of the `f` that panicked is dropped by its
 /// unwinding, and no item is dropped twice.
-pub fn map_owned<P: Place, A: Send, R: Send>(
+pub fn map_owned<A: Send, R: Send>(
     items: Vec<A>,
     work: Work<'_>,
     f: impl Fn(A) -> R + Sync,
@@ -121,7 +121,7 @@ pub fn map_owned<P: Place, A: Send, R: Send>(
     // SAFETY: no element is left to drop; the `n` items stay in the buffer, which `items` frees without dropping them.
     unsafe { items.set_len(0) };
     let left = Disjoint::new(&mut items.spare_capacity_mut()[..n]);
-    map::<P, R>(n, work, |i| {
+    map(n, work, |i| {
         // SAFETY: `map` calls this once per index of `0..n`, and the entry `i` holds an item not moved out before.
         let item = unsafe { left.range(i..i + 1)[0].assume_init_read() };
         f(item)

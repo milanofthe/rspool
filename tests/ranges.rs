@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::thread::ThreadId;
 
-use rspool::{Dispatch, Here, Lent, Pool, Work, Workers};
+use rspool::{Dispatch, Lent, Pool, Work, Workers};
 
 fn lent(threads: usize, dispatch: Dispatch, f: impl FnOnce()) {
     let pool: Arc<dyn Pool> = Arc::new(Workers::new(threads).unwrap());
@@ -31,17 +31,17 @@ fn every_index_is_visited_once() {
             for n in [0, 1, 2, 7, 1000] {
                 for work in [1.0, 1e5, 1e8, f64::INFINITY] {
                     let hits: Vec<AtomicUsize> = (0..n).map(|_| AtomicUsize::new(0)).collect();
-                    rspool::ranges::<Here>(n, Work::ns(work), |r| {
+                    rspool::ranges(n, Work::ns(work), |r| {
                         r.for_each(|i| {
                             hits[i].fetch_add(1, Relaxed);
                         })
                     });
                     assert!(hits.iter().all(|h| h.load(Relaxed) == 1), "{n} {work}");
-                    let v = rspool::map::<Here, _>(n, Work::ns(work), |i| 3 * i);
+                    let v = rspool::map(n, Work::ns(work), |i| 3 * i);
                     assert!(v.iter().enumerate().all(|(i, &x)| x == 3 * i), "{n}");
                     for item in [1, 3] {
                         let mut v = vec![usize::MAX; n];
-                        rspool::chunks_mut::<Here, _>(&mut v, item, Work::ns(work), |i, part| {
+                        rspool::chunks_mut(&mut v, item, Work::ns(work), |i, part| {
                             for (j, x) in part.iter_mut().enumerate() {
                                 *x = i * item + j;
                             }
@@ -60,7 +60,7 @@ fn every_thread_that_claims_has_one_state() {
         for _ in 0..20 {
             let thread_of_state: Mutex<Vec<ThreadId>> = Mutex::new(Vec::new());
             let state_and_thread_of_range: Mutex<Vec<(usize, ThreadId)>> = Mutex::new(Vec::new());
-            let out = rspool::map_init::<Here, _, _>(
+            let out = rspool::map_init(
                 400,
                 Work::ns(f64::INFINITY),
                 || {
@@ -105,7 +105,7 @@ fn work_not_worth_a_thread_runs_serially_as_one_range() {
         let here = std::thread::current().id();
         let seen: Mutex<Vec<std::ops::Range<usize>>> = Mutex::new(Vec::new());
         let states = AtomicUsize::new(0);
-        rspool::ranges_init::<Here, _>(
+        rspool::ranges_init(
             n,
             Work::ns(10.0),
             || states.fetch_add(1, Relaxed),
@@ -143,9 +143,9 @@ fn the_cut_follows_the_work_against_the_section_cost() {
 #[test]
 fn a_loop_in_a_piece_of_a_pool_wide_section_runs_on_its_thread() {
     lent(4, Dispatch::free(4), || {
-        rspool::ranges::<Here>(4, Work::ns(f64::INFINITY), |_| {
+        rspool::ranges(4, Work::ns(f64::INFINITY), |_| {
             let here = std::thread::current().id();
-            rspool::ranges::<Here>(100, Work::ns(f64::INFINITY), |_| {
+            rspool::ranges(100, Work::ns(f64::INFINITY), |_| {
                 assert_eq!(std::thread::current().id(), here);
             });
         });
@@ -156,48 +156,23 @@ fn a_loop_in_a_piece_of_a_pool_wide_section_runs_on_its_thread() {
 fn a_panic_in_a_range_reaches_the_caller() {
     lent(3, Dispatch::free(3), || {
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            rspool::ranges::<Here>(64, Work::ns(f64::INFINITY), |r| {
+            rspool::ranges(64, Work::ns(f64::INFINITY), |r| {
                 assert!(!r.contains(&37), "range with 37")
             });
         }));
         assert!(r.is_err());
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            rspool::map::<Here, usize>(64, Work::ns(f64::INFINITY), |i| {
+            rspool::map(64, Work::ns(f64::INFINITY), |i| {
                 assert!(i != 37, "item 37");
                 i
             })
         }));
         assert!(r.is_err());
         let n = AtomicUsize::new(0);
-        rspool::ranges::<Here>(64, Work::ns(f64::INFINITY), |r| {
+        rspool::ranges(64, Work::ns(f64::INFINITY), |r| {
             n.fetch_add(r.len(), Relaxed);
         });
         assert_eq!(n.into_inner(), 64, "the pool runs after a panic");
-    });
-}
-
-#[cfg(feature = "rayon")]
-#[test]
-fn rayon_loops_visit_every_index_once() {
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(4)
-        .build()
-        .unwrap();
-    pool.install(|| {
-        let hits: Vec<AtomicUsize> = (0..1000).map(|_| AtomicUsize::new(0)).collect();
-        let states = AtomicUsize::new(0);
-        rspool::ranges_init::<rspool::rayon::Rayon, _>(
-            1000,
-            Work::ns(f64::INFINITY),
-            || states.fetch_add(1, Relaxed),
-            |_, r| {
-                r.for_each(|i| {
-                    hits[i].fetch_add(1, Relaxed);
-                })
-            },
-        );
-        assert!(hits.iter().all(|h| h.load(Relaxed) == 1));
-        assert!((1..=4).contains(&states.into_inner()));
     });
 }
 
@@ -222,7 +197,7 @@ fn map_owned_moves_every_item_into_f_once_in_order() {
         for n in [0, 1, 2, 7, 1000] {
             let drops: Vec<AtomicUsize> = (0..n).map(|_| AtomicUsize::new(0)).collect();
             let calls: Vec<AtomicUsize> = (0..n).map(|_| AtomicUsize::new(0)).collect();
-            let out = rspool::map_owned::<Here, _, _>(counted(&drops), Work::ns(work), |c| {
+            let out = rspool::map_owned(counted(&drops), Work::ns(work), |c| {
                 calls[c.i].fetch_add(1, Relaxed);
                 3 * c.i
             });
@@ -243,11 +218,9 @@ fn map_owned_hands_back_results_that_drop_once() {
     lent(4, Dispatch::free(4), || {
         let drops: Vec<AtomicUsize> = (0..500).map(|_| AtomicUsize::new(0)).collect();
         let kept: Vec<AtomicUsize> = (0..500).map(|_| AtomicUsize::new(0)).collect();
-        let out = rspool::map_owned::<Here, _, _>(counted(&drops), Work::ns(f64::INFINITY), |c| {
-            Counted {
-                i: c.i,
-                drops: &kept,
-            }
+        let out = rspool::map_owned(counted(&drops), Work::ns(f64::INFINITY), |c| Counted {
+            i: c.i,
+            drops: &kept,
         });
         assert!(out.iter().enumerate().all(|(i, c)| c.i == i));
         assert!(kept.iter().all(|d| d.load(Relaxed) == 0));
@@ -262,7 +235,7 @@ fn a_panic_in_map_owned_reaches_the_caller_and_drops_no_item_twice() {
     let one = |work: f64| {
         let drops: Vec<AtomicUsize> = (0..64).map(|_| AtomicUsize::new(0)).collect();
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            rspool::map_owned::<Here, _, _>(counted(&drops), Work::ns(work), |c| {
+            rspool::map_owned(counted(&drops), Work::ns(work), |c| {
                 assert!(c.i != 37, "item 37");
                 c.i
             })
@@ -273,23 +246,4 @@ fn a_panic_in_map_owned_reaches_the_caller_and_drops_no_item_twice() {
     };
     one(f64::INFINITY);
     lent(3, Dispatch::free(3), || one(f64::INFINITY));
-}
-
-#[cfg(feature = "rayon")]
-#[test]
-fn rayon_map_owned_moves_every_item_once_in_order() {
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(4)
-        .build()
-        .unwrap();
-    pool.install(|| {
-        let drops: Vec<AtomicUsize> = (0..1000).map(|_| AtomicUsize::new(0)).collect();
-        let out = rspool::map_owned::<rspool::rayon::Rayon, _, _>(
-            counted(&drops),
-            Work::ns(f64::INFINITY),
-            |c| c.i,
-        );
-        assert!(out.iter().enumerate().all(|(i, &x)| x == i));
-        assert!(drops.iter().all(|d| d.load(Relaxed) == 1));
-    });
 }

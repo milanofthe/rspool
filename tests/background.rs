@@ -2,7 +2,6 @@
 //! another: a job that waits for the pieces of its `map` does not start the
 //! next queued job on its own stack, so the depth of a thread's stack does
 //! not grow with the number of queued jobs.
-#![cfg(feature = "rayon")]
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};

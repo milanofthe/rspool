@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use rspool::{Here, Place, Pool, Serial, Spawn, Workers};
+use rspool::{Pool, Serial, Spawn, Workers};
 use rsprobe::{add, scope, Context, Level, Record};
 
 fn rsprobe_records() -> bool {
@@ -149,11 +149,11 @@ fn every_section_counts_its_width_at_the_current_node() {
     let r = recorded(|| {
         rspool::install_lent(lent, || {
             let _s = scope!("section");
-            Here::run_width(16, 4, &|_| ());
-            Here::run_width(16, 1, &|_| ());
-            Here::run_width(2, 2, &|_| {
+            rspool::run_width(16, 4, &|_| ());
+            rspool::run_width(16, 1, &|_| ());
+            rspool::run_width(2, 2, &|_| {
                 let _p = scope!("piece");
-                Here::run_width(8, 2, &|_| ());
+                rspool::run_width(8, 2, &|_| ());
             });
         })
     });
@@ -169,7 +169,7 @@ fn every_section_counts_its_width_at_the_current_node() {
     let below_threshold = Context::new();
     {
         let _c = below_threshold.enter();
-        Here::run_width(16, 1, &|_| ());
+        rspool::run_width(16, 1, &|_| ());
     }
     assert_eq!(get(&below_threshold.record(), &[], "sections"), 0);
 }
@@ -191,8 +191,7 @@ fn a_wide_section_on_workers_records_the_callers_wait() {
         rspool::install_lent(lent, || {
             let _s = scope!("section");
             for _ in 0..16 {
-                rspool::Work::ns(80.0)
-                    .run::<Here>(16, &|_| hold(Duration::from_micros(5), &|| false));
+                rspool::Work::ns(80.0).run(16, &|_| hold(Duration::from_micros(5), &|| false));
             }
         })
     });
@@ -211,8 +210,8 @@ fn without_a_current_context_nothing_is_recorded() {
     let w = Workers::new(4).unwrap();
     work(&w);
     rspool::install(Arc::new(Workers::new(4).unwrap()), || {
-        Here::run_width(16, 4, &|_| ());
-        rspool::Work::ns(f64::INFINITY).run::<Here>(16, &|_| ());
+        rspool::run_width(16, 4, &|_| ());
+        rspool::Work::ns(f64::INFINITY).run(16, &|_| ());
     });
     let r = ctx.record();
     assert_eq!(r.nodes.len(), 1);
@@ -221,32 +220,4 @@ fn without_a_current_context_nothing_is_recorded() {
         "{:?}",
         r.nodes[0]
     );
-}
-
-#[cfg(feature = "rayon")]
-#[test]
-fn rayon_pieces_land_under_the_caller() {
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(4)
-        .build()
-        .unwrap();
-    let r = recorded(|| {
-        let caller = rsprobe::current();
-        pool.install(|| {
-            let _c = caller.enter();
-            let _s = scope!("section");
-            rspool::rayon::run_width(16, 4, &|i| {
-                let _p = scope!("piece");
-                add!("items", i + 1);
-                hold(PIECE, &|| false);
-            });
-        })
-    });
-    if !rsprobe_records() {
-        return;
-    }
-    assert_eq!(get(&r, &["section", "piece"], "calls"), 16);
-    assert_eq!(get(&r, &["section", "piece"], "items"), 16 * 17 / 2);
-    assert_eq!(get(&r, &["section"], "width"), 4);
-    assert!(get(&r, &["section", "piece"], "busy") > 0);
 }
