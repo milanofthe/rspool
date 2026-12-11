@@ -23,7 +23,7 @@
 //! that writes several slices by range takes them as [`Disjoint`].
 //!
 //! A section on `k` threads leaves the sections its pieces open the pool's
-//! threads over `k` ([`width`]): inside a section as wide as the pool,
+//! threads over `k` ([`Work::width`]): inside a section as wide as the pool,
 //! everything runs serially on its piece's thread; inside a narrower one,
 //! the idle threads go to the pieces' own sections.
 //!
@@ -33,13 +33,10 @@
 //! A process whose calls each lend one pool (the bindings of a library for
 //! an interpreter) holds it with [`hold`] and lends [`held`].
 //!
-//! Where nothing is lent, sections run serially ([`width`], [`Here`] and
-//! the rest of the crate root), or on the current rayon pool for code that
-//! asks for that ([`rayon`], feature `rayon`).
+//! Where nothing is lent, every section runs serially on the calling thread.
 //!
 //! A task that runs outside the call that issued it (a section's helper, a
-//! side of a `join` or a task of a `scope` taken from a queue, a rayon piece
-//! on another thread) runs with the issuing thread's current [`rsprobe`]
+//! side of a `join` or a task of a `scope` taken from a queue) runs with the issuing thread's current [`rsprobe`]
 //! node entered, so its scopes and counts land under that node and its time
 //! in the node's `busy`. Every section counts at the current node, at level
 //! DEBUG: `sections`, `width` (the threads it ran on, one for a serial one)
@@ -49,29 +46,23 @@
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
-#[cfg(feature = "rayon")]
 pub mod background;
 pub mod constants;
 mod dispatch;
 mod held;
 mod here;
-mod pending;
 mod pool;
 mod ranges;
 mod rate;
-#[cfg(feature = "rayon")]
-pub mod rayon;
 mod workers;
 
-pub use constants::{GAIN, SPIN};
-pub use dispatch::{kept, Dispatch};
+pub use dispatch::Dispatch;
 pub use held::{held, hold};
 pub use here::{enter, join, scope};
-pub use pending::Pending;
 use pool::Once;
 pub use pool::{Piece, Pool, Serial, Spawn, Task};
 pub use ranges::{chunks_mut, map, map_init, map_owned, ranges, ranges_init, Disjoint};
-pub use rate::{Go, Rate, Work};
+pub use rate::{Rate, Work};
 pub use workers::Workers;
 
 pub(crate) fn lock_ignoring_poison<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -214,6 +205,10 @@ pub(crate) fn share(threads: usize) -> usize {
     }
 }
 
+pub(crate) fn own_share() -> usize {
+    SHARE.with(|s| s.get())
+}
+
 pub(crate) fn piece<R>(lent: Option<&Lent>, inner: usize, f: impl FnOnce() -> R) -> R {
     struct Leave(usize);
     impl Drop for Leave {
@@ -230,22 +225,6 @@ pub(crate) fn piece<R>(lent: Option<&Lent>, inner: usize, f: impl FnOnce() -> R)
     }
 }
 
-/// `f`, a piece of a section a library runs itself (a side of a `join`, a
-/// task of a `scope` on the lent pool or on rayon): counted as a piece on
-/// this thread, `lent` lent here if nothing is (it may run on a worker
-/// that is not the section's), and the sections it opens left `share`
-/// threads (`None`: what this thread has).
-pub fn as_piece<R>(lent: Option<&Lent>, share: Option<usize>, f: impl FnOnce() -> R) -> R {
-    let inner = share.unwrap_or_else(|| SHARE.with(|s| s.get()));
-    piece(lent, inner, f)
-}
-
-/// The threads the sections opened here may take of a pool of `threads`:
-/// all of them, or this thread's share of an enclosing section.
-pub fn share_of(threads: usize) -> usize {
-    share(threads)
-}
-
 fn install_inner<R>(lent: &Lent, f: impl FnOnce() -> R) -> R {
     struct Restore;
     impl Drop for Restore {
@@ -258,70 +237,40 @@ fn install_inner<R>(lent: &Lent, f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// Where sections run: the lent pool or this thread alone ([`Here`]), or
-/// the lent pool or the current rayon pool (`rayon::Rayon`).
-pub trait Place {
-    /// The threads of the place.
-    fn threads() -> usize;
-    /// `f` of what a section costs there, borrowed.
-    fn with_dispatch<R>(f: impl FnOnce(&Dispatch) -> R) -> R;
-    /// The threads a section opened here may take there: all of the
-    /// place's, or this thread's share of an enclosing section.
-    fn cap() -> usize;
-    /// The threads `work` ns of work in `pieces` pieces runs on there, by the
-    /// section cost alone.
-    fn width(work: f64, pieces: usize) -> usize;
-    /// `f(i)` for `i` in `0..n` on `k` threads there (the calling one among
-    /// them), serially for `k < 2`.
-    fn run_width(n: usize, k: usize, f: &Piece<'_>);
+pub(crate) fn with_dispatch<R>(f: impl FnOnce(&Dispatch) -> R) -> R {
+    CURRENT.with(|c| match c.borrow().as_ref() {
+        Some(l) => f(&l.dispatch),
+        None => f(Dispatch::never_ref()),
+    })
 }
 
-/// The lent pool, or this thread alone where none is.
-pub struct Here;
-
-impl Place for Here {
-    fn threads() -> usize {
-        CURRENT.with(|c| c.borrow().as_ref().map_or(1, |l| l.pool.threads().max(1)))
+pub(crate) fn width(work: f64, pieces: usize) -> usize {
+    if pieces < 2 || !(work > 0.0) {
+        return 1;
     }
-
-    fn with_dispatch<R>(f: impl FnOnce(&Dispatch) -> R) -> R {
-        CURRENT.with(|c| match c.borrow().as_ref() {
-            Some(l) => f(&l.dispatch),
-            None => f(Dispatch::never_ref()),
+    CURRENT.with(|c| {
+        c.borrow().as_ref().map_or(1, |l| {
+            let cap = share(l.pool.threads());
+            l.dispatch.width(work, pieces).min(cap).max(1)
         })
-    }
-
-    fn cap() -> usize {
-        CURRENT.with(|c| c.borrow().as_ref().map_or(1, |l| share(l.pool.threads())))
-    }
-
-    fn width(work: f64, pieces: usize) -> usize {
-        if pieces < 2 || !(work > 0.0) {
-            return 1;
-        }
-        CURRENT.with(|c| {
-            c.borrow().as_ref().map_or(1, |l| {
-                let cap = share(l.pool.threads());
-                l.dispatch.width(work, pieces).min(cap).max(1)
-            })
-        })
-    }
-
-    fn run_width(n: usize, k: usize, f: &Piece<'_>) {
-        match current() {
-            Some(l) if n >= 2 && k >= 2 => lent_run(&l, n, k, f),
-            _ => section(n, 1, f, || ()),
-        }
-    }
+    })
 }
 
-pub(crate) fn lent_run(l: &Lent, n: usize, k: usize, f: &Piece<'_>) {
-    let cap = share(l.pool.threads());
-    let k = k.min(n).min(cap).max(1);
-    let inner = (cap / k).max(1);
-    section(n, k, f, || {
-        l.pool.run_width(n, k, &|i| piece(Some(l), inner, || f(i)))
-    });
+/// `f(i)` for `i` in `0..n` on `k` threads of the lent pool (the calling
+/// one among them), within this thread's share of an enclosing section;
+/// serially for `k < 2` or where nothing is lent.
+pub fn run_width(n: usize, k: usize, f: &Piece<'_>) {
+    match current() {
+        Some(l) if n >= 2 && k >= 2 => {
+            let cap = share(l.pool.threads());
+            let k = k.min(n).min(cap).max(1);
+            let inner = (cap / k).max(1);
+            section(n, k, f, || {
+                l.pool.run_width(n, k, &|i| piece(Some(&l), inner, || f(i)))
+            });
+        }
+        _ => section(n, 1, f, || ()),
+    }
 }
 
 /// The threads of the lent pool this thread may use: all of them, or in a
@@ -329,24 +278,16 @@ pub(crate) fn lent_run(l: &Lent, n: usize, k: usize, f: &Piece<'_>) {
 /// library sizes its own work by: a piece of a sweep whose every thread
 /// takes points has one, as if it ran alone.
 pub fn threads() -> usize {
-    share(Here::threads()).max(1)
+    CURRENT.with(|c| {
+        c.borrow()
+            .as_ref()
+            .map_or(1, |l| share(l.pool.threads()))
+            .max(1)
+    })
 }
 
 /// What a section costs on the lent pool ([`Dispatch::never`] where none
 /// is).
 pub fn dispatch() -> Dispatch {
-    Here::with_dispatch(Dispatch::clone)
-}
-
-/// The threads `work` ns of work in `pieces` pieces runs on here: as many
-/// of the lent pool's as it is worth, within this thread's share of an
-/// enclosing section; one (serially) where nothing is lent.
-pub fn width(work: f64, pieces: usize) -> usize {
-    Here::width(work, pieces)
-}
-
-/// Run `n` pieces of `ops` ops at `rate` together, on as many threads as
-/// they are worth here.
-pub fn run_rated(n: usize, ops: f64, rate: &Rate, f: &Piece<'_>) {
-    Work::of(ops, rate).run::<Here>(n, f)
+    with_dispatch(Dispatch::clone)
 }

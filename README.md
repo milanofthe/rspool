@@ -6,9 +6,9 @@ A host lends a pool once; every parallel section in the code it calls, whatever 
 
 A section that is not worth a second thread runs on the calling thread without touching the pool. A section on `k` threads leaves its pieces' own sections their share of the pool, so nesting never oversubscribes it. Results never depend on how a section was scheduled.
 
-Without a lent pool, sections run serially, or on the current rayon pool for code that asks for it (feature `rayon`). Time comes from the clock of rsprobe; on targets without a clock (wasm32) and without a host clock, nothing is timed.
+Without a lent pool, sections run serially. Time comes from the clock of rsprobe; on targets without a clock (wasm32) and without a host clock, nothing is timed.
 
-Long work that must not hold up the sections (a compile, say) runs as background jobs on threads of their own (`rspool::background`, feature `rayon`).
+Long work that must not hold up the sections (a compile, say) runs as background jobs on threads of their own (`rspool::background`).
 
 A task carries its issuer's [rsprobe](https://github.com/milanofthe/rsprobe) scope, and every section counts its width there at level DEBUG, and on `Workers` the caller's wait for its helpers.
 rspool depends on rsprobe without features; a binary that wants a record enables `rsprobe/on` itself.

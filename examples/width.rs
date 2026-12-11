@@ -59,7 +59,7 @@ fn main() {
         rspool::install(pool, || {
             let _s = rsprobe::scope!("sections");
             for _ in 0..sections {
-                rspool::run_rated(pieces, ops, &rate, &|_| busy(piece));
+                rspool::Work::of(ops, &rate).run(pieces, &|_| busy(piece));
                 busy(gap);
             }
         });

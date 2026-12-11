@@ -2,12 +2,12 @@
 //! solve (a compile of tens to hundreds of milliseconds), on threads of their
 //! own.
 //!
-//! On the pool a host lends, or on the current rayon pool, such a job would
-//! starve the latency-bound work there: a worker waiting in a `join` takes a
-//! piece of it and holds the caller's critical path for its duration. Jobs
-//! therefore run on threads of their own, half as many as the pool of the
-//! first caller has (the pool lent to it or else its current rayon pool), so
-//! a burst of jobs never owns every thread the host gave either.
+//! On the pool a host lends, such a job would starve the latency-bound work
+//! there: a worker waiting in a `join` takes a piece of it and holds the
+//! caller's critical path for its duration. Jobs
+//! therefore run on threads of their own, half as many as the pool lent to
+//! the first caller has (as the machine has logical cores where nothing is
+//! lent), so a burst of jobs never owns every thread the host gave either.
 //!
 //! A thread runs one job at a time, start to end. The pieces of a [`map`] in
 //! a job are claimed one by one by the thread that runs the job and by the
@@ -18,8 +18,8 @@
 //! another.
 //!
 //! A [`map`] outside a job has a caller that waits for it: its pieces run on
-//! the threads that caller holds, the pool lent to it or else its current
-//! rayon pool, as wide as the pieces go.
+//! the pool lent to that caller, as wide as the pieces go, or serially where
+//! nothing is lent.
 
 use std::any::Any;
 use std::cell::Cell;
@@ -30,7 +30,13 @@ use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 fn threads() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
-    *N.get_or_init(|| (crate::rayon::threads() / 2).max(1))
+    *N.get_or_init(|| {
+        let host = crate::current().map_or_else(
+            || std::thread::available_parallelism().map_or(1, |p| p.get()),
+            |l| l.pool.threads(),
+        );
+        (host / 2).max(1)
+    })
 }
 
 /// Run `job` on a background thread, alongside the jobs submitted before it:
@@ -76,7 +82,7 @@ pub fn map<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
         return (0..n).map(f).collect();
     }
     if !BACKGROUND_THREAD.get() {
-        return crate::map::<crate::rayon::Rayon, _>(n, crate::Work::ns(f64::INFINITY), f);
+        return crate::map(n, crate::Work::ns(f64::INFINITY), f);
     }
     let slots: Vec<Mutex<Option<T>>> = (0..n).map(|_| Mutex::new(None)).collect();
     let piece = |i: usize| {

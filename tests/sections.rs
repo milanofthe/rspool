@@ -4,7 +4,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use rspool::{Dispatch, Here, Lent, Place, Pool, Rate, Serial, Workers};
+use rspool::{Dispatch, Lent, Pool, Rate, Serial, Work, Workers};
 
 #[test]
 fn a_section_goes_as_wide_as_its_work_is_worth() {
@@ -40,7 +40,7 @@ fn workers_measure_what_a_section_costs_them() {
 fn nothing_is_lent_outside_install() {
     assert!(rspool::current().is_none());
     assert_eq!(rspool::threads(), 1);
-    assert_eq!(rspool::width(f64::INFINITY, 100), 1);
+    assert_eq!(rspool::Work::ns(f64::INFINITY).width(100), 1);
     let w: Arc<dyn Pool> = Arc::new(Workers::new(3).unwrap());
     rspool::install(w, || {
         assert!(rspool::current().is_some());
@@ -59,7 +59,7 @@ fn every_piece_runs_once_however_wide() {
     rspool::install_lent(lent, || {
         for k in 1..=5 {
             let hits: Vec<AtomicUsize> = (0..97).map(|_| AtomicUsize::new(0)).collect();
-            Here::run_width(97, k, &|i| {
+            rspool::run_width(97, k, &|i| {
                 hits[i].fetch_add(1, Ordering::Relaxed);
             });
             assert!(hits.iter().all(|h| h.load(Ordering::Relaxed) == 1), "{k}");
@@ -75,22 +75,28 @@ fn a_piece_leaves_its_sections_its_share_of_the_pool() {
         pool: w,
     };
     rspool::install_lent(lent, || {
-        assert_eq!(rspool::width(f64::INFINITY, 100), 8);
+        assert_eq!(rspool::Work::ns(f64::INFINITY).width(100), 8);
         let inner = AtomicUsize::new(usize::MAX);
         let threads = AtomicUsize::new(0);
-        Here::run_width(8, 8, &|_| {
-            inner.fetch_min(rspool::width(f64::INFINITY, 100), Ordering::Relaxed);
+        rspool::run_width(8, 8, &|_| {
+            inner.fetch_min(
+                rspool::Work::ns(f64::INFINITY).width(100),
+                Ordering::Relaxed,
+            );
             threads.fetch_max(rspool::threads(), Ordering::Relaxed);
         });
         assert_eq!(inner.into_inner(), 1);
         assert_eq!(threads.into_inner(), 1);
         let inner = AtomicUsize::new(0);
-        Here::run_width(2, 2, &|_| {
-            inner.fetch_max(rspool::width(f64::INFINITY, 100), Ordering::Relaxed);
+        rspool::run_width(2, 2, &|_| {
+            inner.fetch_max(
+                rspool::Work::ns(f64::INFINITY).width(100),
+                Ordering::Relaxed,
+            );
         });
         assert_eq!(inner.into_inner(), 4);
         assert_eq!(
-            rspool::width(f64::INFINITY, 100),
+            rspool::Work::ns(f64::INFINITY).width(100),
             8,
             "the share comes back after the section"
         );
@@ -101,9 +107,9 @@ fn a_piece_leaves_its_sections_its_share_of_the_pool() {
 fn a_serial_pool_keeps_everything_on_its_thread() {
     let lent = Lent::new(Arc::new(Serial));
     rspool::install_lent(lent, || {
-        assert_eq!(rspool::width(f64::INFINITY, 100), 1);
+        assert_eq!(rspool::Work::ns(f64::INFINITY).width(100), 1);
         let here = std::thread::current().id();
-        Here::run_width(16, 16, &|_| assert_eq!(std::thread::current().id(), here));
+        rspool::run_width(16, 16, &|_| assert_eq!(std::thread::current().id(), here));
     });
 }
 
@@ -114,7 +120,7 @@ fn rated_sections_compute_every_piece_once() {
         let r = Rate::new(1.0);
         for _ in 0..50 {
             let hits: Vec<AtomicUsize> = (0..1000).map(|_| AtomicUsize::new(0)).collect();
-            rspool::run_rated(1000, 1e6, &r, &|i| {
+            Work::of(1e6, &r).run(1000, &|i| {
                 hits[i].fetch_add(1, Ordering::Relaxed);
             });
             assert!(hits.iter().all(|h| h.load(Ordering::Relaxed) == 1));
@@ -122,57 +128,8 @@ fn rated_sections_compute_every_piece_once() {
     });
 }
 
-#[cfg(feature = "rayon")]
-#[test]
-fn rayon_sections_measure_the_pool_and_run_every_piece() {
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(4)
-        .build()
-        .unwrap();
-    pool.install(|| {
-        rspool::rayon::prepare();
-        let d = rspool::rayon::dispatch();
-        assert_eq!(d.threads(), 4);
-        let hits: Vec<AtomicUsize> = (0..97).map(|_| AtomicUsize::new(0)).collect();
-        rspool::rayon::run_width(97, 4, &|i| {
-            hits[i].fetch_add(1, Ordering::Relaxed);
-        });
-        assert!(hits.iter().all(|h| h.load(Ordering::Relaxed) == 1));
-    });
-}
-
-#[cfg(feature = "rayon")]
-#[test]
-fn a_rayon_piece_leaves_its_sections_the_whole_pool() {
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(4)
-        .build()
-        .unwrap();
-    pool.install(|| {
-        let inner = AtomicUsize::new(0);
-        rspool::rayon::run_width(2, 2, &|_| {
-            inner.fetch_max(rspool::rayon::width(f64::INFINITY, 100), Ordering::Relaxed);
-        });
-        assert_eq!(inner.into_inner(), 4);
-    });
-}
-
-#[cfg(feature = "rayon")]
-#[test]
-fn a_caller_on_one_thread_enters_a_wider_pool_for_work_worth_it() {
-    let one = rayon::ThreadPoolBuilder::new()
-        .num_threads(1)
-        .build()
-        .unwrap();
-    one.install(|| {
-        assert!(rspool::rayon::width_on(4, 1e9, 64) > 1);
-        assert_eq!(rspool::rayon::width_on(4, 1.0, 64), 1);
-    });
-}
-
 #[test]
 fn a_section_takes_the_width_its_estimate_is_worth() {
-    use rspool::{Go, Work};
     let w: Arc<dyn Pool> = Arc::new(Workers::new(4).unwrap());
     let lent = Lent {
         dispatch: Dispatch::new((0..=4).map(|k| 1e3 * k as f64).collect()),
@@ -182,22 +139,20 @@ fn a_section_takes_the_width_its_estimate_is_worth() {
         let r = Rate::new(2.0);
         for ops in [1e2, 1e3, 1e4, 1e5, 1e6] {
             let k = rspool::dispatch().width(ops * 2.0, 64);
-            let go = if k >= 2 { Go::Wide(k) } else { Go::Here };
-            assert_eq!(Work::of(ops, &r).go::<Here>(64), go, "{ops}");
-            assert_eq!(Work::ns(ops * 2.0).go::<Here>(64), go, "{ops}");
+            assert_eq!(Work::of(ops, &r).width(64), k, "{ops}");
+            assert_eq!(Work::ns(ops * 2.0).width(64), k, "{ops}");
         }
-        assert_eq!(Work::of(1e6, &r).go::<Here>(64), Go::Wide(4));
-        assert_eq!(Work::of(1e2, &r).go::<Here>(64), Go::Here);
+        assert_eq!(Work::of(1e6, &r).width(64), 4);
+        assert_eq!(Work::of(1e2, &r).width(64), 1);
     });
 }
 
 #[test]
 fn small_work_stays_serial() {
-    use rspool::{Go, Work};
     let w: Arc<dyn Pool> = Arc::new(Workers::new(4).unwrap());
     rspool::install(w.clone(), || {
         let r = Rate::new(1.0);
         let below_break_even = Work::of(rspool::dispatch().break_even() * 0.5, &r);
-        assert!((0..1000).all(|_| below_break_even.go::<Here>(64) == Go::Here));
+        assert!((0..1000).all(|_| below_break_even.width(64) == 1));
     });
 }

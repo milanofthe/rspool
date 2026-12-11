@@ -111,12 +111,6 @@ impl Dispatch {
     /// count it takes the shortest on, if that saves at least [`GAIN`] of
     /// the serial time; one (serially) otherwise.
     pub fn width(&self, work: f64, pieces: usize) -> usize {
-        self.width_after(work, pieces, 0.0)
-    }
-
-    /// [`width`](Self::width) for a section that pays `extra` ns more on
-    /// two threads or more (a hand-off into the pool it runs on).
-    pub fn width_after(&self, work: f64, pieces: usize, extra: f64) -> usize {
         if !(work > 0.0) || pieces < 2 || work < self.break_even {
             return 1;
         }
@@ -126,7 +120,7 @@ impl Dispatch {
         let p = pieces as f64;
         let mut best = (1, work);
         for k in 2..=pieces.min(self.threads()) {
-            let t = work * pieces.div_ceil(k) as f64 / p + self.cost[k] + extra;
+            let t = work * pieces.div_ceil(k) as f64 / p + self.cost[k];
             if t < best.1 {
                 best = (k, t);
             }
@@ -228,22 +222,4 @@ impl Dispatch {
         }
         Dispatch::new(cost)
     }
-}
-
-static KEPT: std::sync::Mutex<Vec<(bool, usize, Dispatch)>> = std::sync::Mutex::new(Vec::new());
-
-/// [`Dispatch::free`] (`free`) or [`Dispatch::assumed`] on `threads`
-/// threads, made once.
-pub fn kept(free: bool, threads: usize) -> Dispatch {
-    let mut k = crate::lock_ignoring_poison(&KEPT);
-    if let Some(e) = k.iter().find(|e| e.0 == free && e.1 == threads) {
-        return e.2.clone();
-    }
-    let d = if free {
-        Dispatch::free(threads)
-    } else {
-        Dispatch::assumed(threads)
-    };
-    k.push((free, threads, d.clone()));
-    d
 }

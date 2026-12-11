@@ -5,12 +5,10 @@
 //! record (level DEBUG) goes to the file named by `RSPROBE_RECORD`, one
 //! line per case to stderr.
 //!
-//!     cargo run --release --example idle --features rayon,rsprobe/on -- \
-//!         runner=workers threads=32 width=8 [key=value ...]
+//!     cargo run --release --example idle --features rsprobe/on -- \
+//!         threads=32 width=8 [key=value ...]
 //!
 //! Keys (defaults in brackets):
-//! - `runner`: `workers` (rspool's own pool) or `rayon` (a rayon pool,
-//!   sections through `rspool::rayon`) [workers]
 //! - `threads`, `width`: the pool's threads and the section's [8, 8]
 //! - `pieces`, `piece`: pieces per section and the ops of each [12, 20000]
 //! - `serial`: `lu:N`, a dense factorization of order N; `mv:N`, a dense
@@ -19,7 +17,7 @@
 //!   work (the rows of its matrix); `0`: the serial work writes it [0]
 //! - `rounds` [400]
 //! - `spin`: how long the workers of `workers` look for work before they
-//!   sleep, in us [rspool::SPIN]
+//!   sleep, in us [rspool::constants::SPIN]
 //! - `pin` (Linux): `none`; `caller`, the calling thread on the first
 //!   allowed CPU; `away`, that and the workers on the allowed CPUs other
 //!   than that CPU's core [none]
@@ -286,13 +284,15 @@ fn main() {
             .map_or(d.to_string(), |(_, v)| v.clone())
     };
     let num = |k: &str, d: &str| -> u64 { get(k, d).parse().expect("a number") };
-    let runner = get("runner", "workers");
     let threads = num("threads", "8") as usize;
     let width = num("width", "8") as usize;
     let pieces = num("pieces", "12") as usize;
     let piece = num("piece", "20000");
     let rounds = num("rounds", "400") as usize;
-    let spin = Duration::from_micros(num("spin", &rspool::SPIN.as_micros().to_string()));
+    let spin = Duration::from_micros(num(
+        "spin",
+        &rspool::constants::SPIN.as_micros().to_string(),
+    ));
     let pin_s = get("pin", "none");
     let pin = Pin::parse(&pin_s);
     let serial_s = get("serial", "lu:256");
@@ -377,12 +377,7 @@ fn main() {
                     }
                     ops(piece);
                 };
-                if runner == "rayon" {
-                    #[cfg(feature = "rayon")]
-                    rspool::rayon::run_width(pieces, width, &f);
-                } else {
-                    <rspool::Here as rspool::Place>::run_width(pieces, width, &f);
-                }
+                rspool::run_width(pieces, width, &f);
             }
             let section_s = s.elapsed().as_secs_f64();
             let now = cpu::current();
@@ -405,28 +400,12 @@ fn main() {
     };
 
     let t = Instant::now();
-    match runner.as_str() {
-        "workers" => {
-            let pool: Arc<dyn rspool::Pool> = Arc::new(pin.start_workers_unpinned(|| {
-                rspool::Workers::with_spin(threads, spin).expect("the worker threads")
-            }));
-            let _on = ctx.enter();
-            rspool::install(pool, &mut body);
-        }
-        #[cfg(feature = "rayon")]
-        "rayon" => {
-            let p = pin.clone();
-            let pool = rayon::ThreadPoolBuilder::new()
-                .num_threads(threads)
-                .start_handler(move |_| p.workers())
-                .build()
-                .expect("a rayon pool");
-            pool.install(|| {
-                let _on = ctx.enter();
-                body()
-            });
-        }
-        _ => panic!("runner=workers|rayon (rayon with the feature)"),
+    let pool: Arc<dyn rspool::Pool> = Arc::new(pin.start_workers_unpinned(|| {
+        rspool::Workers::with_spin(threads, spin).expect("the worker threads")
+    }));
+    {
+        let _on = ctx.enter();
+        rspool::install(pool, &mut body);
     }
     let wall = t.elapsed().as_secs_f64();
     let n = t_serial.len().max(1);
@@ -441,7 +420,7 @@ fn main() {
     };
     let (start, issue) = (median(&mut t_start), median(&mut t_own));
     eprintln!(
-        "{runner} threads {threads} width {width} spin {} pin {pin_s} serial {serial_s} feed {}: serial {:.1} us [{:.1}..{:.1}] (alone {:.1}), section {:.1} us [{:.1}..{:.1}] (piece alone {:.1}), start {:.2} us, issue {:.2} us, remote pieces {:.1}%, moved core {moved_core}/{n} l3 {moved_l3}/{n}, wall {wall:.2} s",
+        "threads {threads} width {width} spin {} pin {pin_s} serial {serial_s} feed {}: serial {:.1} us [{:.1}..{:.1}] (alone {:.1}), section {:.1} us [{:.1}..{:.1}] (piece alone {:.1}), start {:.2} us, issue {:.2} us, remote pieces {:.1}%, moved core {moved_core}/{n} l3 {moved_l3}/{n}, wall {wall:.2} s",
         spin.as_micros(),
         u8::from(feed),
         sm * 1e6,

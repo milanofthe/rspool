@@ -28,7 +28,7 @@ fn check(ran: &'static AtomicUsize) {
         7
     });
     assert_eq!((r, ran.load(Relaxed)), (7, TASKS * 15));
-    assert_eq!(enter(f64::INFINITY, || 3), 3);
+    assert_eq!(enter(Work::ns(f64::INFINITY), || 3), 3);
 }
 
 #[test]
