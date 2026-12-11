@@ -24,3 +24,14 @@ jobs:
       - run: cargo test
       - run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
       - run: cargo build --target wasm32-unknown-unknown
+  miri:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri, rust-src
+      - run: cargo miri test --lib --test held --test results --test allocations --test probe
+        env:
+          MIRIFLAGS: -Zmiri-ignore-leaks
