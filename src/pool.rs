@@ -45,7 +45,20 @@ pub trait Pool: Send + Sync {
     fn scope<'s>(&self, body: &mut (dyn FnMut(&dyn Spawn<'s>) + Send)) {
         queued(|s| body(s))
     }
+    /// Run `job` on a thread of the pool while that thread has no piece of
+    /// a section to run, so that the jobs and the sections together never
+    /// take more threads than the pool has ([`background`](crate::background)).
+    /// A job given `ahead` runs before the jobs queued without it. The
+    /// default runs it here at once, as a pool without a thread to spare
+    /// must.
+    fn background(&self, job: Job, ahead: bool) {
+        let _ = ahead;
+        job()
+    }
 }
+
+/// A job of [`Pool::background`].
+pub type Job = Box<dyn FnOnce() + Send>;
 
 pub(crate) fn queued<'s, R>(body: impl FnOnce(&dyn Spawn<'s>) -> R) -> R {
     let queue = Queue(std::sync::Mutex::new(std::collections::VecDeque::new()));

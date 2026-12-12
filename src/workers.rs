@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex};
 
-use crate::constants::{SPIN, SPIN_YIELD_EVERY};
+use crate::constants::{BACKGROUND_SHARE, SPIN, SPIN_YIELD_EVERY};
 use crate::{lock_ignoring_poison, Dispatch, Origin, Pool, Spawn};
 
 /// A pool of threads that steal work: `threads - 1` workers and the thread
@@ -23,6 +23,11 @@ use crate::{lock_ignoring_poison, Dispatch, Origin, Pool, Spawn};
 /// A sleeping worker is woken only for work the workers looking for it do
 /// not cover, so a pool wider than its sections keeps about as many
 /// workers awake as the sections take.
+///
+/// A worker that finds no piece of a section takes the next
+/// [background job](Pool::background), and at most the threads over
+/// [`BACKGROUND_SHARE`] run jobs at once. A pool that is dropped runs the
+/// jobs still queued before its workers end.
 pub struct Workers {
     shared: Arc<Shared>,
     threads: usize,
@@ -54,6 +59,9 @@ struct Shared {
     sleepers: AtomicUsize,
     sleep: Mutex<()>,
     wake: Condvar,
+    jobs: Mutex<VecDeque<crate::Job>>,
+    jobs_running: AtomicUsize,
+    jobs_at_once: usize,
 }
 
 const OUTSIDE_QUEUE: usize = 0;
@@ -106,6 +114,29 @@ impl Shared {
         Some(job)
     }
 
+    fn take_job(&self, at_once: usize) -> Option<crate::Job> {
+        let mut jobs = lock_ignoring_poison(&self.jobs);
+        if jobs.is_empty() || self.jobs_running.load(SeqCst) >= at_once {
+            return None;
+        }
+        self.jobs_running.fetch_add(1, SeqCst);
+        jobs.pop_front()
+    }
+
+    fn job_due(&self) -> bool {
+        self.jobs_running.load(SeqCst) < self.jobs_at_once
+            && !lock_ignoring_poison(&self.jobs).is_empty()
+    }
+
+    fn run_job(&self, job: crate::Job) {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+        self.jobs_running.fetch_sub(1, SeqCst);
+        if self.sleepers.load(SeqCst) > 0 && self.job_due() {
+            let _g = lock_ignoring_poison(&self.sleep);
+            self.wake.notify_one();
+        }
+    }
+
     fn wait_until(&self, done: impl Fn() -> bool) {
         let mut idle = 0u32;
         while !done() {
@@ -131,12 +162,22 @@ impl Shared {
         self.spinning.fetch_add(1, SeqCst);
         loop {
             if self.shutdown.load(SeqCst) {
+                while let Some(job) = self.take_job(usize::MAX) {
+                    self.run_job(job);
+                }
                 return;
             }
             if let Some(job) = self.find() {
                 self.spinning.fetch_sub(1, SeqCst);
                 // SAFETY: a queued job's section waits for it.
                 unsafe { job.execute() };
+                self.spinning.fetch_add(1, SeqCst);
+                since = rsprobe::Instant::now();
+                continue;
+            }
+            if let Some(job) = self.take_job(self.jobs_at_once) {
+                self.spinning.fetch_sub(1, SeqCst);
+                self.run_job(job);
                 self.spinning.fetch_add(1, SeqCst);
                 since = rsprobe::Instant::now();
                 continue;
@@ -153,7 +194,7 @@ impl Shared {
             let mut g = lock_ignoring_poison(&self.sleep);
             self.spinning.fetch_sub(1, SeqCst);
             self.sleepers.fetch_add(1, SeqCst);
-            while self.queued.load(SeqCst) == 0 && !self.shutdown.load(SeqCst) {
+            while self.queued.load(SeqCst) == 0 && !self.job_due() && !self.shutdown.load(SeqCst) {
                 g = self.wake.wait(g).unwrap_or_else(|e| e.into_inner());
             }
             self.sleepers.fetch_sub(1, SeqCst);
@@ -298,6 +339,9 @@ impl Workers {
             sleepers: AtomicUsize::new(0),
             sleep: Mutex::new(()),
             wake: Condvar::new(),
+            jobs: Mutex::new(VecDeque::new()),
+            jobs_running: AtomicUsize::new(0),
+            jobs_at_once: (threads / BACKGROUND_SHARE).max(1),
         });
         let mut w = Workers {
             shared,
@@ -415,6 +459,24 @@ impl Pool for Workers {
         self.shared.wait_until(|| scope.open.load(SeqCst) == 0);
         resume(scope.panic);
     }
+
+    fn background(&self, job: crate::Job, ahead: bool) {
+        if self.handles.is_empty() {
+            return job();
+        }
+        let sh = &*self.shared;
+        {
+            let mut jobs = lock_ignoring_poison(&sh.jobs);
+            match ahead {
+                true => jobs.push_front(job),
+                false => jobs.push_back(job),
+            }
+        }
+        if sh.sleepers.load(SeqCst) > 0 {
+            let _g = lock_ignoring_poison(&sh.sleep);
+            sh.wake.notify_one();
+        }
+    }
 }
 
 impl Drop for Workers {
@@ -424,8 +486,11 @@ impl Drop for Workers {
             let _g = lock_ignoring_poison(&self.shared.sleep);
             self.shared.wake.notify_all();
         }
+        let here = std::thread::current().id();
         for h in self.handles.drain(..) {
-            let _ = h.join();
+            if h.thread().id() != here {
+                let _ = h.join();
+            }
         }
     }
 }
