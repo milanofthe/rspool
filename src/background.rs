@@ -1,69 +1,65 @@
 //! Background jobs: long work that must not hold up the sections of a
-//! solve (a compile of tens to hundreds of milliseconds), on threads of their
-//! own.
+//! solve (a compile of tens to hundreds of milliseconds).
 //!
-//! On the pool a host lends, such a job would starve the latency-bound work
-//! there: a worker waiting in a `join` takes a piece of it and holds the
-//! caller's critical path for its duration. Jobs
-//! therefore run on threads of their own, half as many as the pool lent to
-//! the first caller has (as the machine has logical cores where nothing is
-//! lent), so a burst of jobs never owns every thread the host gave either.
+//! A job runs on the pool lent where it is submitted, on a thread of the
+//! pool that has no piece of a section to run ([`Pool::background`]). The
+//! jobs and the sections together therefore never take more threads than
+//! the pool has, and the number of threads a host lends is the number the
+//! process runs on. On [`Workers`](crate::Workers) at most a share of the
+//! threads runs jobs at once ([`BACKGROUND_SHARE`]), so that a burst of
+//! jobs never takes every thread the host gave. Where nothing is lent, or
+//! the pool has no thread to spare, a job runs at once on the thread that
+//! submits it, so that thread must not hold anything the job takes.
 //!
-//! A thread runs one job at a time, start to end. The pieces of a [`map`] in
-//! a job are claimed one by one by the thread that runs the job and by the
-//! threads that are idle, which take them before the next queued job. A
-//! thread whose pieces are all claimed waits only for the pieces in flight:
-//! it never runs other work meanwhile, so the depth of its stack does not
-//! depend on how many jobs are queued, and a job is never held up behind
-//! another.
+//! A thread runs one job at a time, start to end. The pieces of a [`map`]
+//! in a job are claimed by the thread that runs the job and by the threads
+//! of the pool that take its helpers, which go ahead of the queued jobs. A
+//! thread whose pieces are all claimed waits only for the pieces in flight,
+//! so the depth of its stack does not depend on how many jobs are queued.
 //!
 //! A [`map`] outside a job has a caller that waits for it: its pieces run on
 //! the pool lent to that caller, as wide as the pieces go, or serially where
 //! nothing is lent.
+//!
+//! [`BACKGROUND_SHARE`]: crate::constants::BACKGROUND_SHARE
 
 use std::any::Any;
-use std::cell::Cell;
-use std::collections::{BTreeSet, VecDeque};
+use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 
-fn threads() -> usize {
-    static N: OnceLock<usize> = OnceLock::new();
-    *N.get_or_init(|| {
-        let host = crate::current().map_or_else(
-            || std::thread::available_parallelism().map_or(1, |p| p.get()),
-            |l| l.pool.threads(),
-        );
-        (host / 2).max(1)
-    })
-}
+use crate::{lock_ignoring_poison, Pool};
 
-/// Run `job` on a background thread, alongside the jobs submitted before it:
-/// the threads take them in order as they come, so independent jobs land
-/// together rather than one after another. A job that needs another's
-/// result is submitted by it, or does that work itself. The submission is
-/// one push to the queue, so it costs the caller nothing measurable. It
-/// fails, with nothing queued, when the background threads could not be
-/// started. A panic in the job is caught and ends only the job. The job runs
-/// in the scope `background` under the rsprobe node current where it was
-/// submitted.
-pub fn submit(job: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
+/// Run `job` in the background on the pool lent here, after the jobs
+/// submitted before it, or at once on this thread where nothing is lent or
+/// the pool has no thread to spare. A job that needs another's result is
+/// submitted by it, or does that work itself. A panic in the job is caught
+/// and ends only the job. The job runs in the scope `background` under the
+/// rsprobe node current where it was submitted.
+pub fn submit(job: impl FnOnce() + Send + 'static) {
     let node = rsprobe::current();
+    let finished = {
+        let mut s = lock();
+        let seq = s.next_seq;
+        s.next_seq += 1;
+        s.unfinished.insert(seq);
+        Finished(seq)
+    };
+    let lent = crate::current().map(|l| l.pool);
+    let pool = lent.as_ref().map(Arc::downgrade);
     let job = move || {
+        let _finished = finished;
         let _node = node.enter();
         let _s = rsprobe::scope!("background");
-        job()
+        let _in_job = InJob::enter(pool);
+        let _ = catch_unwind(AssertUnwindSafe(job));
     };
-    threads_started()?;
-    let mut s = lock();
-    let seq = s.next_seq;
-    s.next_seq += 1;
-    s.unfinished.insert(seq);
-    s.queued.push_back((seq, Box::new(job)));
-    drop(s);
-    WORK.notify_one();
-    Ok(())
+    match lent {
+        Some(pool) => pool.background(Box::new(job), false),
+        None => job(),
+    }
 }
 
 /// Wait until every job submitted before this call has run.
@@ -74,48 +70,49 @@ pub fn drain() {
     drop(DONE.wait_while(s, waiting));
 }
 
-/// `f(i)` for `i` in `0..n`, in order: in a job on the background threads
-/// that are idle, else on the threads the caller holds. A panic of a piece
-/// reaches the caller once the pieces in flight are done.
+/// `f(i)` for `i` in `0..n`, in order: in a job on the threads of its pool
+/// that take its helpers, else on the threads the caller holds. A panic of
+/// a piece reaches the caller once the pieces in flight are done.
 pub fn map<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
     if n < 2 {
         return (0..n).map(f).collect();
     }
-    if !BACKGROUND_THREAD.get() {
+    let Some(pool) = JOB_POOL.with(|p| p.borrow().as_ref().and_then(Weak::upgrade)) else {
         return crate::map(n, crate::Work::ns(f64::INFINITY), f);
-    }
+    };
     let slots: Vec<Mutex<Option<T>>> = (0..n).map(|_| Mutex::new(None)).collect();
     let piece = |i: usize| {
         let r = f(i);
-        *slots[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
+        *lock_ignoring_poison(&slots[i]) = Some(r);
     };
-    let section = Section {
+    let piece: &(dyn Fn(usize) + Sync) = &piece;
+    // SAFETY: the piece is called only for an index claimed below `n`, and
+    // this function returns only after every such call has returned (see
+    // `Section`), so the borrow outlives every use of the erased pointer.
+    let piece: *const (dyn Fn(usize) + Sync + 'static) = unsafe { std::mem::transmute(piece) };
+    let section = Arc::new(Section {
         next: AtomicUsize::new(0),
         n,
-        piece: &piece,
-        helpers: AtomicUsize::new(0),
+        piece,
+        active: AtomicUsize::new(0),
         panic: Mutex::new(None),
-    };
-    let shared = Shared(std::ptr::from_ref(&section).cast::<Section<'static>>());
-    let mut s = lock();
-    s.sections.push(shared);
-    let idle = s.idle;
-    drop(s);
-    match n > idle {
-        true => WORK.notify_all(),
-        false => (1..n).for_each(|_| WORK.notify_one()),
+        left: Mutex::new(()),
+        none_active: Condvar::new(),
+    });
+    for _ in 1..n.min(pool.threads()) {
+        let helper = section.clone();
+        pool.background(Box::new(move || helper.help()), true);
     }
     section.claim();
-    let mut s = lock();
-    s.sections.retain(|o| !std::ptr::eq(o.0, shared.0));
-    let s = DONE.wait_while(s, |_| section.helpers.load(Ordering::Acquire) > 0);
-    drop(s);
-    let panic = section
-        .panic
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take();
-    if let Some(p) = panic {
+    let mut g = lock_ignoring_poison(&section.left);
+    while section.active.load(Ordering::SeqCst) > 0 {
+        g = section
+            .none_active
+            .wait(g)
+            .unwrap_or_else(|e| e.into_inner());
+    }
+    drop(g);
+    if let Some(p) = lock_ignoring_poison(&section.panic).take() {
         resume_unwind(p);
     }
     (slots.into_iter())
@@ -123,146 +120,117 @@ pub fn map<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
         .collect()
 }
 
-struct Section<'a> {
+struct Section {
     next: AtomicUsize,
     n: usize,
-    piece: &'a (dyn Fn(usize) + Sync),
-    helpers: AtomicUsize,
+    piece: *const (dyn Fn(usize) + Sync + 'static),
+    active: AtomicUsize,
     panic: Mutex<Option<Box<dyn Any + Send>>>,
+    left: Mutex<()>,
+    none_active: Condvar,
 }
 
-impl Section<'_> {
+// SAFETY: the piece behind the pointer is `Sync` and is called only for an
+// index claimed below `n`. A helper counts itself `active` before it claims,
+// and `map` returns only once its own claims have reached `n` and no helper
+// is active, so no call outlives the piece. A helper that runs after that
+// finds every index claimed and never calls it.
+unsafe impl Send for Section {}
+unsafe impl Sync for Section {}
+
+impl Section {
     fn claim(&self) {
         let claimed = catch_unwind(AssertUnwindSafe(|| loop {
-            let i = self.next.fetch_add(1, Ordering::Relaxed);
+            let i = self.next.fetch_add(1, Ordering::SeqCst);
             if i >= self.n {
                 break;
             }
-            (self.piece)(i);
+            // SAFETY: `i` is claimed below `n` (see `Section`).
+            unsafe { (*self.piece)(i) };
         }));
         if let Err(p) = claimed {
-            self.next.store(self.n, Ordering::Relaxed);
-            let mut first = self.panic.lock().unwrap_or_else(|e| e.into_inner());
-            first.get_or_insert(p);
+            self.next.store(self.n, Ordering::SeqCst);
+            lock_ignoring_poison(&self.panic).get_or_insert(p);
         }
     }
 
-    fn open(&self) -> bool {
-        self.next.load(Ordering::Relaxed) < self.n
+    fn help(&self) {
+        self.active.fetch_add(1, Ordering::SeqCst);
+        self.claim();
+        self.active.fetch_sub(1, Ordering::SeqCst);
+        let _g = lock_ignoring_poison(&self.left);
+        self.none_active.notify_all();
     }
-}
-
-#[derive(Clone, Copy)]
-struct Shared(*const Section<'static>);
-
-// SAFETY: the section lives in the frame of `map`, which takes it out of
-// the list and then waits for every helper that took it from there to
-// leave it before it returns; its fields are `Sync`.
-unsafe impl Send for Shared {}
-
-fn threads_started() -> std::io::Result<()> {
-    static STARTED: OnceLock<Result<(), (std::io::ErrorKind, String)>> = OnceLock::new();
-    let started = STARTED.get_or_init(|| {
-        for i in 0..threads() {
-            let detached_so_process_can_exit = std::thread::Builder::new()
-                .name(format!("rspool-background-{i}"))
-                .spawn(run)
-                .map_err(|e| (e.kind(), e.to_string()))?;
-            drop(detached_so_process_can_exit);
-        }
-        Ok(())
-    });
-    started
-        .clone()
-        .map_err(|(kind, text)| std::io::Error::new(kind, text))
-}
-
-enum Next {
-    Help(Shared),
-    Run(u64, Job),
 }
 
 thread_local! {
-    static BACKGROUND_THREAD: Cell<bool> = const { Cell::new(false) };
+    static JOB_POOL: RefCell<Option<Weak<dyn Pool>>> = const { RefCell::new(None) };
 }
 
-fn run() {
-    BACKGROUND_THREAD.set(true);
-    loop {
-        let next = {
-            let mut s = lock();
-            loop {
-                // SAFETY: a section in the list is alive (see `Shared`).
-                let open = s.sections.iter().find(|o| unsafe { (*o.0).open() });
-                if let Some(&o) = open {
-                    unsafe { (*o.0).helpers.fetch_add(1, Ordering::AcqRel) };
-                    break Next::Help(o);
-                }
-                if let Some((seq, job)) = s.queued.pop_front() {
-                    break Next::Run(seq, job);
-                }
-                s.idle += 1;
-                s = WORK.wait(s).unwrap_or_else(|e| e.into_inner());
-                s.idle -= 1;
-            }
-        };
-        match next {
-            Next::Help(o) => {
-                // SAFETY: counted among its helpers, so its `map` waits.
-                let section = unsafe { &*o.0 };
-                section.claim();
-                let s = lock();
-                section.helpers.fetch_sub(1, Ordering::AcqRel);
-                drop(s);
-                DONE.notify_all();
-            }
-            Next::Run(seq, job) => {
-                let _ = catch_unwind(AssertUnwindSafe(job));
-                lock().unfinished.remove(&seq);
-                DONE.notify_all();
-            }
-        }
+struct InJob(Option<Weak<dyn Pool>>);
+
+impl InJob {
+    fn enter(pool: Option<Weak<dyn Pool>>) -> InJob {
+        InJob(JOB_POOL.with(|p| p.replace(pool)))
     }
 }
 
-type Job = Box<dyn FnOnce() + Send>;
+impl Drop for InJob {
+    fn drop(&mut self) {
+        let outer = self.0.take();
+        JOB_POOL.with(|p| *p.borrow_mut() = outer);
+    }
+}
+
+struct Finished(u64);
+
+impl Drop for Finished {
+    fn drop(&mut self) {
+        lock().unfinished.remove(&self.0);
+        DONE.notify_all();
+    }
+}
 
 struct State {
     next_seq: u64,
     unfinished: BTreeSet<u64>,
-    queued: VecDeque<(u64, Job)>,
-    sections: Vec<Shared>,
-    idle: usize,
 }
 
 fn lock() -> MutexGuard<'static, State> {
-    STATE.lock().unwrap_or_else(|e| e.into_inner())
+    lock_ignoring_poison(&STATE)
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
     next_seq: 0,
     unfinished: BTreeSet::new(),
-    queued: VecDeque::new(),
-    sections: Vec::new(),
-    idle: 0,
 });
-static WORK: Condvar = Condvar::new();
 static DONE: Condvar = Condvar::new();
 
 #[cfg(test)]
 mod tests {
     use super::{drain, map, submit};
+    use crate::constants::BACKGROUND_SHARE;
+    use crate::{install, Pool, Workers};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+    use std::sync::Arc;
 
     const PIECES: usize = 1000;
+    const THREADS: usize = 4;
+
+    fn workers() -> Arc<dyn Pool> {
+        Arc::new(Workers::new(THREADS).expect("the workers start"))
+    }
 
     fn here_and_in_a_job(check: fn()) {
         check();
         let (done, checked) = std::sync::mpsc::channel();
-        submit(move || {
-            check();
-            let _ = done.send(());
-        })
-        .expect("the background threads start");
+        let pool = workers();
+        install(pool.clone(), || {
+            submit(move || {
+                check();
+                let _ = done.send(());
+            })
+        });
         drain();
         assert!(checked.try_recv().is_ok(), "the check failed in a job");
     }
@@ -279,5 +247,43 @@ mod tests {
             assert!(raised.is_err());
             assert_eq!(map(PIECES, |i| i).len(), PIECES);
         });
+    }
+
+    #[test]
+    fn jobs_run_on_the_lent_threads_and_never_on_more_than_their_share() {
+        static RUNNING: AtomicUsize = AtomicUsize::new(0);
+        static MOST: AtomicUsize = AtomicUsize::new(0);
+        let jobs = 2 * THREADS;
+        let caller = std::thread::current().id();
+        let (ran_on, ids) = std::sync::mpsc::channel();
+        let pool = workers();
+        install(pool.clone(), || {
+            for _ in 0..jobs {
+                let ran_on = ran_on.clone();
+                submit(move || {
+                    MOST.fetch_max(RUNNING.fetch_add(1, SeqCst) + 1, SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    RUNNING.fetch_sub(1, SeqCst);
+                    let _ = ran_on.send(std::thread::current().id());
+                });
+            }
+        });
+        drain();
+        let ids: Vec<_> = ids.try_iter().collect();
+        assert_eq!(ids.len(), jobs);
+        assert!(
+            ids.iter().all(|&id| id != caller),
+            "a job ran on the caller"
+        );
+        assert!(MOST.load(SeqCst) <= THREADS / BACKGROUND_SHARE);
+        drop(pool);
+    }
+
+    #[test]
+    fn a_job_runs_at_once_where_nothing_is_lent() {
+        let ran = Arc::new(AtomicBool::new(false));
+        let flag = ran.clone();
+        submit(move || flag.store(true, SeqCst));
+        assert!(ran.load(SeqCst));
     }
 }

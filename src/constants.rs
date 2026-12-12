@@ -50,3 +50,8 @@ pub const SPIN: std::time::Duration = std::time::Duration::from_micros(300);
 /// looks, and spins between them: rarely enough to answer fast, often
 /// enough to let another thread on the core run.
 pub const SPIN_YIELD_EVERY: u32 = 64;
+/// The threads of [`Workers`](crate::Workers) over this many run
+/// [background jobs](crate::background) at most at once, one at least: a
+/// burst of jobs (the compiles of a model's kernels) leaves the other
+/// threads to the sections of the solve that the jobs speed up later.
+pub const BACKGROUND_SHARE: usize = 2;

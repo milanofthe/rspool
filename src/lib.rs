@@ -60,7 +60,7 @@ pub use dispatch::Dispatch;
 pub use held::{held, hold};
 pub use here::{enter, join, scope};
 use pool::Once;
-pub use pool::{Piece, Pool, Serial, Spawn, Task};
+pub use pool::{Job, Piece, Pool, Serial, Spawn, Task};
 pub use ranges::{chunks_mut, map, map_init, map_owned, ranges, ranges_init, Disjoint};
 pub use rate::{Rate, Work};
 pub use workers::Workers;
