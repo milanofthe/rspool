@@ -66,45 +66,9 @@ pub use ranges::{chunks_mut, map, map_init, map_owned, ranges, ranges_init, Disj
 pub use rate::{Rate, Work};
 pub use workers::Workers;
 
+#[cfg_attr(any(target_arch = "x86_64", target_arch = "aarch64"), repr(align(128)))]
 #[cfg_attr(
-    any(
-        target_arch = "x86_64",
-        target_arch = "aarch64",
-        target_arch = "arm64ec",
-        target_arch = "powerpc64"
-    ),
-    repr(align(128))
-)]
-#[cfg_attr(target_arch = "s390x", repr(align(256)))]
-#[cfg_attr(target_arch = "m68k", repr(align(16)))]
-#[cfg_attr(
-    any(
-        target_arch = "arm",
-        target_arch = "mips",
-        target_arch = "mips32r6",
-        target_arch = "mips64",
-        target_arch = "mips64r6",
-        target_arch = "sparc",
-        target_arch = "hexagon"
-    ),
-    repr(align(32))
-)]
-#[cfg_attr(
-    not(any(
-        target_arch = "x86_64",
-        target_arch = "aarch64",
-        target_arch = "arm64ec",
-        target_arch = "powerpc64",
-        target_arch = "s390x",
-        target_arch = "m68k",
-        target_arch = "arm",
-        target_arch = "mips",
-        target_arch = "mips32r6",
-        target_arch = "mips64",
-        target_arch = "mips64r6",
-        target_arch = "sparc",
-        target_arch = "hexagon"
-    )),
+    not(any(target_arch = "x86_64", target_arch = "aarch64")),
     repr(align(64))
 )]
 pub(crate) struct Line<T>(pub(crate) T);

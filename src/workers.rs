@@ -2,7 +2,7 @@
 //! stretches between sections.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicPtr, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex, TryLockError};
 
 use crate::constants::{BACKGROUND_SHARE, SPIN, SPIN_YIELD_EVERY};
@@ -83,7 +83,7 @@ thread_local! {
 }
 
 struct Open {
-    queued: AtomicUsize,
+    queued: AtomicIsize,
     seats: AtomicUsize,
 }
 
@@ -234,9 +234,8 @@ impl Shared {
     }
 
     fn uncovered(&self) -> bool {
-        let queued = self.open.queued.load(SeqCst) as isize;
         let seats = self.open.seats.load(SeqCst) as isize;
-        queued + seats > self.idle.spinning.load(SeqCst) as isize
+        self.open.queued.load(SeqCst) + seats > self.idle.spinning.load(SeqCst) as isize
     }
 
     fn wake(&self, needed: impl Fn() -> bool) -> bool {
@@ -518,7 +517,7 @@ impl Workers {
         let shared = Arc::new(Shared {
             queues: (0..threads).map(|_| Mutex::new(VecDeque::new())).collect(),
             open: Line(Open {
-                queued: AtomicUsize::new(0),
+                queued: AtomicIsize::new(0),
                 seats: AtomicUsize::new(0),
             }),
             idle: Line(Idle {

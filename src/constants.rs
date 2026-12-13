@@ -44,31 +44,11 @@ pub const CALIBRATION_LINES: usize = 8;
 /// The bytes between two counters that different threads write, so that a
 /// write to one does not take the other's cache line from the other
 /// threads. Target: 128 on x86_64 (Intel's spatial prefetcher fetches
-/// 64-byte lines in pairs since Sandy Bridge), aarch64 (the big cores of
-/// Apple's M series have 128-byte lines) and powerpc64; 256 on s390x; 32 on
-/// arm, mips, sparc and hexagon; 16 on m68k; 64 elsewhere. The same table as
-/// the `CachePadded` of crossbeam-utils.
-pub const CACHE_LINE: usize = if cfg!(any(
-    target_arch = "x86_64",
-    target_arch = "aarch64",
-    target_arch = "arm64ec",
-    target_arch = "powerpc64"
-)) {
+/// 64-byte lines in pairs since Sandy Bridge) and on aarch64 (the big cores
+/// of Apple's M series have 128-byte lines), 64 elsewhere, as the
+/// `CachePadded` of crossbeam-utils has it for these targets.
+pub const CACHE_LINE: usize = if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
     128
-} else if cfg!(target_arch = "s390x") {
-    256
-} else if cfg!(target_arch = "m68k") {
-    16
-} else if cfg!(any(
-    target_arch = "arm",
-    target_arch = "mips",
-    target_arch = "mips32r6",
-    target_arch = "mips64",
-    target_arch = "mips64r6",
-    target_arch = "sparc",
-    target_arch = "hexagon"
-)) {
-    32
 } else {
     64
 };
