@@ -168,6 +168,10 @@ pub fn install<R>(pool: Arc<dyn Pool>, f: impl FnOnce() -> R) -> R {
 
 /// [`install`] with the section cost given.
 pub fn install_lent<R>(lent: Lent, f: impl FnOnce() -> R) -> R {
+    install_shared(lent, WHOLE_POOL, f)
+}
+
+pub(crate) fn install_shared<R>(lent: Lent, share: usize, f: impl FnOnce() -> R) -> R {
     struct Restore(Option<Lent>, usize);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -178,7 +182,7 @@ pub fn install_lent<R>(lent: Lent, f: impl FnOnce() -> R) -> R {
     }
     let _restore = Restore(
         CURRENT.with(|c| c.replace(Some(lent))),
-        SHARE.with(|s| s.replace(WHOLE_POOL)),
+        SHARE.with(|s| s.replace(share)),
     );
     f()
 }
