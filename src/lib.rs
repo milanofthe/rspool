@@ -35,12 +35,13 @@
 //!
 //! Where nothing is lent, every section runs serially on the calling thread.
 //!
-//! A task that runs outside the call that issued it (a section's helper, a
-//! side of a `join` or a task of a `scope` taken from a queue) runs with the issuing thread's current [`rsprobe`]
-//! node entered, so its scopes and counts land under that node and its time
-//! in the node's `busy`. Every section counts at the current node, at level
-//! DEBUG: `sections`, `width` (the threads it ran on, one for a serial one)
-//! and `serial`. A wide section on [`Workers`] adds `wait`, the time the
+//! Work that runs on another thread than the one that issued it (the pieces
+//! a helper of a section claims, a side of a `join` or a task of a `scope`
+//! that another thread takes from a queue) runs with the issuing thread's
+//! current [`rsprobe`] node entered, so its scopes and counts land under
+//! that node and its time in the node's `busy`. Every section counts at the
+//! current node, at level DEBUG: `sections`, `width` (the threads it ran on,
+//! one for a serial one) and `serial`. A wide section on [`Workers`] adds `wait`, the time the
 //! calling thread waits for its helpers after its own pieces.
 
 use std::cell::Cell;
@@ -65,8 +66,57 @@ pub use ranges::{chunks_mut, map, map_init, map_owned, ranges, ranges_init, Disj
 pub use rate::{Rate, Work};
 pub use workers::Workers;
 
-#[repr(align(64))]
+#[cfg_attr(
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "arm64ec",
+        target_arch = "powerpc64"
+    ),
+    repr(align(128))
+)]
+#[cfg_attr(target_arch = "s390x", repr(align(256)))]
+#[cfg_attr(target_arch = "m68k", repr(align(16)))]
+#[cfg_attr(
+    any(
+        target_arch = "arm",
+        target_arch = "mips",
+        target_arch = "mips32r6",
+        target_arch = "mips64",
+        target_arch = "mips64r6",
+        target_arch = "sparc",
+        target_arch = "hexagon"
+    ),
+    repr(align(32))
+)]
+#[cfg_attr(
+    not(any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "arm64ec",
+        target_arch = "powerpc64",
+        target_arch = "s390x",
+        target_arch = "m68k",
+        target_arch = "arm",
+        target_arch = "mips",
+        target_arch = "mips32r6",
+        target_arch = "mips64",
+        target_arch = "mips64r6",
+        target_arch = "sparc",
+        target_arch = "hexagon"
+    )),
+    repr(align(64))
+)]
 pub(crate) struct Line<T>(pub(crate) T);
+
+impl<T> std::ops::Deref for Line<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+const _: () = assert!(std::mem::align_of::<Line<u8>>() == constants::CACHE_LINE);
 
 pub(crate) fn lock_ignoring_poison<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())

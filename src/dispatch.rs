@@ -185,7 +185,7 @@ impl Dispatch {
         let piece = |i: usize| {
             let t = rsprobe::Instant::now();
             for l in &lines[i * CALIBRATION_LINES..(i + 1) * CALIBRATION_LINES] {
-                l.0.fetch_add(1, Relaxed);
+                l.fetch_add(1, Relaxed);
             }
             while !cfg!(target_arch = "wasm32") && t.elapsed() < busy {
                 std::hint::spin_loop();

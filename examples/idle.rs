@@ -42,7 +42,6 @@
 
 mod common;
 
-const THREAD_SLOTS: usize = 256;
 static NEXT_SLOT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 thread_local! {
     static SLOT: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
@@ -357,9 +356,7 @@ fn main() {
     let mut t_own = Vec::with_capacity(rounds);
     let mut t_last = Vec::with_capacity(rounds);
     let (mut helpers_ran, mut own_pieces) = (0usize, 0usize);
-    let arrive: Vec<AtomicU64> = (0..THREAD_SLOTS)
-        .map(|_| AtomicU64::new(u64::MAX))
-        .collect();
+    let arrive: Vec<AtomicU64> = (0..threads).map(|_| AtomicU64::new(u64::MAX)).collect();
     let own_count = AtomicU64::new(0);
     let (mut moved_core, mut moved_l3) = (0, 0);
     let (remote, pieces_run) = (AtomicU64::new(0), AtomicU64::new(0));
@@ -433,7 +430,7 @@ fn main() {
                     t_own.push(o as f64 * 1e-9);
                 }
                 let mine = SLOT.with(|c| c.get());
-                let helpers: Vec<u64> = (0..THREAD_SLOTS)
+                let helpers: Vec<u64> = (0..arrive.len())
                     .filter(|&k| k != mine)
                     .map(|k| arrive[k].load(Relaxed))
                     .filter(|&t| t != u64::MAX)
