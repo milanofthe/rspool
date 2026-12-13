@@ -32,6 +32,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: miri, rust-src
-      - run: cargo miri test --lib --test held --test results --test allocations --test probe
+      - run: cargo miri test --lib --test held --test results --test allocations --test probe --test share
         env:
           MIRIFLAGS: -Zmiri-ignore-leaks
