@@ -33,6 +33,9 @@
 //! the share of pieces run on another L3 than the calling thread's
 //! (`remote`).
 
+mod common;
+
+use common::quantiles;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -261,12 +264,6 @@ impl Pin {
         }
         started
     }
-}
-
-fn quantiles(v: &mut [f64]) -> [f64; 3] {
-    v.sort_by(f64::total_cmp);
-    let q = |p: f64| v[((v.len() - 1) as f64 * p).round() as usize];
-    [q(0.5), q(0.1), q(0.9)]
 }
 
 fn main() {
