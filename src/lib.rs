@@ -65,6 +65,9 @@ pub use ranges::{chunks_mut, map, map_init, map_owned, ranges, ranges_init, Disj
 pub use rate::{Rate, Work};
 pub use workers::Workers;
 
+#[repr(align(64))]
+pub(crate) struct Line<T>(pub(crate) T);
+
 pub(crate) fn lock_ignoring_poison<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }

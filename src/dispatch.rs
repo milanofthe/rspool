@@ -8,7 +8,7 @@ use crate::constants::{
     ASSUMED_HELPER_NS, ASSUMED_SECTION_NS, CALIBRATION_LINES, CALIBRATION_PIECE_NS,
     CALIBRATION_ROUNDS, GAIN,
 };
-use crate::Piece;
+use crate::{Line, Piece};
 
 /// What a section costs on a pool: `cost(k)` ns for a section on `k`
 /// threads, the calling one among them. A section of `work` ns of serial
@@ -178,9 +178,7 @@ impl Dispatch {
         if threads < 2 {
             return Dispatch::never();
         }
-        #[repr(align(64))]
-        struct Line(AtomicU64);
-        let lines: Vec<Line> = (0..threads * CALIBRATION_LINES)
+        let lines: Vec<Line<AtomicU64>> = (0..threads * CALIBRATION_LINES)
             .map(|_| Line(AtomicU64::new(0)))
             .collect();
         let busy = std::time::Duration::from_nanos(CALIBRATION_PIECE_NS);
