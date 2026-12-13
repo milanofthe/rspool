@@ -1,5 +1,7 @@
 //! A piece's share of the pool bounds the sections opened under it: in a
-//! task of a scope that another thread runs, and inside `enter`.
+//! task of a scope that another thread runs, and inside `enter`. The pool
+//! and the share a piece lends on a helper end with the piece, also when it
+//! panics.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::Arc;
@@ -66,4 +68,46 @@ fn enter_keeps_the_share_of_its_caller() {
         assert_eq!(inside.into_inner(), SHARE);
         assert_eq!(widest(), THREADS, "the share comes back after enter");
     });
+}
+
+fn on_every_thread(run: impl Fn(&rspool::Piece<'_>), f: impl Fn() + Sync) {
+    let arrived = AtomicUsize::new(0);
+    run(&|_| {
+        arrived.fetch_add(1, SeqCst);
+        while arrived.load(SeqCst) < THREADS {
+            std::thread::yield_now();
+        }
+        f();
+    });
+}
+
+#[test]
+fn a_piece_lends_the_pool_on_a_helper_only_while_it_runs() {
+    let pool: Arc<dyn Pool> = Arc::new(Workers::new(THREADS).expect("the workers start"));
+    let lent = Lent {
+        dispatch: Dispatch::free(THREADS),
+        pool: pool.clone(),
+    };
+    rspool::install_lent(lent, || {
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            on_every_thread(
+                |f| rspool::run_width(THREADS, THREADS, f),
+                || {
+                    assert_eq!(rspool::threads(), 1);
+                    panic!("piece");
+                },
+            );
+        }));
+        assert!(r.is_err());
+    });
+    let lent_after = AtomicUsize::new(0);
+    on_every_thread(
+        |f| pool.run_width(THREADS, THREADS, f),
+        || {
+            if rspool::is_lent() || rspool::threads() != 1 || widest() != 1 {
+                lent_after.fetch_add(1, SeqCst);
+            }
+        },
+    );
+    assert_eq!(lent_after.into_inner(), 0);
 }

@@ -43,7 +43,7 @@
 //! and `serial`. A wide section on [`Workers`] adds `wait`, the time the
 //! calling thread waits for its helpers after its own pieces.
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::sync::Arc;
 
 pub mod background;
@@ -121,7 +121,7 @@ impl Lent {
 }
 
 thread_local! {
-    pub(crate) static CURRENT: RefCell<Option<Lent>> = const { RefCell::new(None) };
+    static CURRENT: Cell<*const Lent> = const { Cell::new(std::ptr::null()) };
     static SHARE: Cell<usize> = const { Cell::new(WHOLE_POOL) };
     static PIECES_RUNNING: Cell<u32> = const { Cell::new(0) };
 }
@@ -168,33 +168,38 @@ pub fn install<R>(pool: Arc<dyn Pool>, f: impl FnOnce() -> R) -> R {
 
 /// [`install`] with the section cost given.
 pub fn install_lent<R>(lent: Lent, f: impl FnOnce() -> R) -> R {
-    install_shared(lent, WHOLE_POOL, f)
+    install_shared(&lent, WHOLE_POOL, f)
 }
 
-pub(crate) fn install_shared<R>(lent: Lent, share: usize, f: impl FnOnce() -> R) -> R {
-    struct Restore(Option<Lent>, usize);
+pub(crate) fn install_shared<R>(lent: &Lent, share: usize, f: impl FnOnce() -> R) -> R {
+    struct Restore(*const Lent, usize);
     impl Drop for Restore {
         fn drop(&mut self) {
-            let p = self.0.take();
-            CURRENT.with(|c| *c.borrow_mut() = p);
+            CURRENT.with(|c| c.set(self.0));
             SHARE.with(|s| s.set(self.1));
         }
     }
     let _restore = Restore(
-        CURRENT.with(|c| c.replace(Some(lent))),
+        CURRENT.with(|c| c.replace(lent)),
         SHARE.with(|s| s.replace(share)),
     );
     f()
 }
 
+pub(crate) fn with_lent<R>(f: impl FnOnce(Option<&Lent>) -> R) -> R {
+    let lent = CURRENT.with(Cell::get);
+    // SAFETY: `CURRENT` is null or the `Lent` of the innermost `install_shared` on this thread, borrowed for that call, which puts the previous one back when it returns or unwinds; `f` runs inside the call, and the reference does not outlive `f`.
+    f(unsafe { lent.as_ref() })
+}
+
 /// What is lent on this thread.
 pub fn current() -> Option<Lent> {
-    CURRENT.with(|c| c.borrow().clone())
+    with_lent(|l| l.cloned())
 }
 
 /// Whether a pool is lent on this thread (nothing taken or cloned).
 pub fn is_lent() -> bool {
-    CURRENT.with(|c| c.borrow().is_some())
+    !CURRENT.with(Cell::get).is_null()
 }
 
 /// Whether this thread is running a piece of a section.
@@ -213,47 +218,28 @@ pub(crate) fn own_share() -> usize {
     SHARE.with(|s| s.get())
 }
 
-pub(crate) fn piece<R>(lent: Option<&Lent>, inner: usize, f: impl FnOnce() -> R) -> R {
-    struct Leave(usize);
+pub(crate) fn piece<R>(lent: &Lent, inner: usize, f: impl FnOnce() -> R) -> R {
+    struct Leave;
     impl Drop for Leave {
         fn drop(&mut self) {
             PIECES_RUNNING.with(|p| p.set(p.get() - 1));
-            SHARE.with(|s| s.set(self.0));
         }
     }
     PIECES_RUNNING.with(|p| p.set(p.get() + 1));
-    let _leave = Leave(SHARE.with(|s| s.replace(inner)));
-    match lent {
-        Some(l) if CURRENT.with(|c| c.borrow().is_none()) => install_inner(l, f),
-        _ => f(),
-    }
-}
-
-fn install_inner<R>(lent: &Lent, f: impl FnOnce() -> R) -> R {
-    struct Restore;
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            CURRENT.with(|c| *c.borrow_mut() = None);
-        }
-    }
-    CURRENT.with(|c| *c.borrow_mut() = Some(lent.clone()));
-    let _restore = Restore;
-    f()
+    let _leave = Leave;
+    with_lent(|here| install_shared(here.unwrap_or(lent), inner, f))
 }
 
 pub(crate) fn with_dispatch<R>(f: impl FnOnce(&Dispatch) -> R) -> R {
-    CURRENT.with(|c| match c.borrow().as_ref() {
-        Some(l) => f(&l.dispatch),
-        None => f(Dispatch::never_ref()),
-    })
+    with_lent(|l| f(l.map_or(Dispatch::never_ref(), |l| &l.dispatch)))
 }
 
 pub(crate) fn width(work: f64, pieces: usize) -> usize {
     if pieces < 2 || !(work > 0.0) {
         return 1;
     }
-    CURRENT.with(|c| {
-        c.borrow().as_ref().map_or(1, |l| {
+    with_lent(|l| {
+        l.map_or(1, |l| {
             let cap = share(l.pool.threads());
             l.dispatch.width(work, pieces).min(cap).max(1)
         })
@@ -264,17 +250,17 @@ pub(crate) fn width(work: f64, pieces: usize) -> usize {
 /// one among them), within this thread's share of an enclosing section;
 /// serially for `k < 2` or where nothing is lent.
 pub fn run_width(n: usize, k: usize, f: &Piece<'_>) {
-    match current() {
+    with_lent(|lent| match lent {
         Some(l) if n >= 2 && k >= 2 => {
             let cap = share(l.pool.threads());
             let k = k.min(n).min(cap).max(1);
             let inner = (cap / k).max(1);
             section(n, k, f, || {
-                l.pool.run_width(n, k, &|i| piece(Some(&l), inner, || f(i)))
+                l.pool.run_width(n, k, &|i| piece(l, inner, || f(i)))
             });
         }
         _ => section(n, 1, f, || ()),
-    }
+    })
 }
 
 /// The threads of the lent pool this thread may use: all of them, or in a
@@ -282,12 +268,7 @@ pub fn run_width(n: usize, k: usize, f: &Piece<'_>) {
 /// library sizes its own work by: a piece of a sweep whose every thread
 /// takes points has one, as if it ran alone.
 pub fn threads() -> usize {
-    CURRENT.with(|c| {
-        c.borrow()
-            .as_ref()
-            .map_or(1, |l| share(l.pool.threads()))
-            .max(1)
-    })
+    with_lent(|l| l.map_or(1, |l| share(l.pool.threads())).max(1))
 }
 
 /// What a section costs on the lent pool ([`Dispatch::never`] where none
