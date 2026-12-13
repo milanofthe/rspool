@@ -9,18 +9,13 @@
 //! FACTOR is the rate over the true cost of an op (1: right, 100: a
 //! hundred times too high); GAP_US the serial work between sections.
 
-use std::hint::spin_loop;
+mod common;
+
+use common::busy;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const OPS_PER_PIECE: f64 = 1000.0;
-
-fn busy(d: Duration) {
-    let t = Instant::now();
-    while t.elapsed() < d {
-        spin_loop();
-    }
-}
 
 fn main() {
     let a: Vec<f64> = std::env::args()
