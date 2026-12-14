@@ -1,6 +1,7 @@
 //! The workers: every piece once, awake or woken; a section gets its width
 //! and no more; sections nest, and a thread waiting for its section runs
-//! the pieces of another; threads outside the pool share it; a section
+//! the pieces of another; a queued task goes ahead of a seat; threads
+//! outside the pool share it; a section
 //! returns only after its helpers left it; panics reach the section that
 //! waits.
 
@@ -207,6 +208,35 @@ fn a_thread_waiting_for_its_section_runs_the_pieces_of_another() {
             }
         });
     });
+}
+
+#[test]
+fn a_queued_task_goes_ahead_of_a_seat() {
+    use rspool::{Pool, Spawn, Workers};
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let w = Workers::new(2).unwrap();
+    let caller = std::thread::current().id();
+    let flags: [AtomicBool; 4] = std::array::from_fn(|_| AtomicBool::new(false));
+    let [worker_holds_a_task, task_and_seat_are_open, task_ran, seat_came_first] = &flags;
+    w.scope(&mut |s: &dyn Spawn<'_>| {
+        s.spawn(Box::new(move |_: &dyn Spawn<'_>| {
+            worker_holds_a_task.store(true, SeqCst);
+            until(task_and_seat_are_open);
+        }));
+        until(worker_holds_a_task);
+        s.spawn(Box::new(move |_: &dyn Spawn<'_>| {
+            task_ran.store(true, SeqCst);
+        }));
+        w.run_width(2, 2, &|_| {
+            if std::thread::current().id() == caller {
+                task_and_seat_are_open.store(true, SeqCst);
+                until(task_ran);
+            } else if !task_ran.load(SeqCst) {
+                seat_came_first.store(true, SeqCst);
+            }
+        });
+    });
+    assert!(!seat_came_first.load(SeqCst));
 }
 
 #[test]
