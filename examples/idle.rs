@@ -11,8 +11,11 @@
 //! Keys (defaults in brackets):
 //! - `threads`, `width`: the pool's threads and the section's [8, 8]
 //! - `pieces`, `piece`: pieces per section and the ops of each [12, 20000]
+//! - `piece_us`: if given, each piece is busy for this many us instead of
+//!   running `piece` ops
 //! - `serial`: `lu:N`, a dense factorization of order N; `mv:N`, a dense
-//!   matrix-vector product of order N; or `ops:K`, K ops [lu:256]
+//!   matrix-vector product of order N; `ops:K`, K ops; or `us:T`, busy for
+//!   T us [lu:256]
 //! - `feed`: `1`: the section's pieces write the input of the next serial
 //!   work (the rows of its matrix); `0`: the serial work writes it [0]
 //! - `rounds` [400]
@@ -27,15 +30,24 @@
 //! a piece is measured before the pool starts and printed with the case.
 //! Per case: median and 10/90 percentiles over the rounds of the serial
 //! work and the section, the median time from a section's start to the
-//! first piece on another thread (`start`) and to the first piece on the
-//! calling thread, after it queued the section's helpers (`issue`), how often the calling
+//! first piece on another thread (`start`), to the first piece on the
+//! calling thread, after it published the section and woke the workers it
+//! wakes (`issue`), and to the first piece of the last helper thread that
+//! ran one (`last`), the helper threads that ran a piece and the pieces run
+//! on the calling thread (means per section), the section's median less one
+//! piece alone (`beyond`), how often the calling
 //! thread was on another core or L3 than in the round before (`moved`), and
 //! the share of pieces run on another L3 than the calling thread's
 //! (`remote`).
 
 mod common;
 
-use common::quantiles;
+static NEXT_SLOT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+thread_local! {
+    static SLOT: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+}
+
+use common::{busy, quantiles};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -62,6 +74,7 @@ enum Kind {
     Lu,
     Mv,
     Ops(u64),
+    Us(u64),
 }
 
 #[derive(Clone, Copy)]
@@ -82,7 +95,8 @@ impl Serial {
             Some(("lu", n)) => (Kind::Lu, n.parse().expect("lu:N")),
             Some(("mv", n)) => (Kind::Mv, n.parse().expect("mv:N")),
             Some(("ops", k)) => (Kind::Ops(k.parse().expect("ops:K")), 1),
-            _ => panic!("serial=lu:N, mv:N or ops:K"),
+            Some(("us", t)) => (Kind::Us(t.parse().expect("us:T")), 1),
+            _ => panic!("serial=lu:N, mv:N, ops:K or us:T"),
         };
         let input: Vec<f64> = (0..n * n)
             .map(|k| {
@@ -107,6 +121,10 @@ impl Serial {
         let n = self.n;
         match self.kind {
             Kind::Ops(k) => ops(k),
+            Kind::Us(t) => {
+                busy(Duration::from_micros(t));
+                0.0
+            }
             Kind::Lu => {
                 let w = &mut self.working_copy;
                 if !fed {
@@ -285,6 +303,13 @@ fn main() {
     let width = num("width", "8") as usize;
     let pieces = num("pieces", "12") as usize;
     let piece = num("piece", "20000");
+    let piece_us = get("piece_us", "");
+    let run_piece = move || match piece_us.parse::<u64>() {
+        Ok(t) => busy(Duration::from_micros(t)),
+        Err(_) => {
+            ops(piece);
+        }
+    };
     let rounds = num("rounds", "400") as usize;
     let spin = Duration::from_micros(num(
         "spin",
@@ -309,9 +334,7 @@ fn main() {
     let serial_alone = median_alone(&mut || {
         serial.run(false);
     });
-    let piece_alone = median_alone(&mut || {
-        ops(piece);
-    });
+    let piece_alone = median_alone(&mut || run_piece());
 
     let ctx = rsprobe::Context::builder()
         .threshold(rsprobe::Level::DEBUG)
@@ -331,6 +354,10 @@ fn main() {
     let mut t_section = Vec::with_capacity(rounds);
     let mut t_start = Vec::with_capacity(rounds);
     let mut t_own = Vec::with_capacity(rounds);
+    let mut t_last = Vec::with_capacity(rounds);
+    let (mut helpers_ran, mut own_pieces) = (0usize, 0usize);
+    let arrive: Vec<AtomicU64> = (0..threads).map(|_| AtomicU64::new(u64::MAX)).collect();
+    let own_count = AtomicU64::new(0);
     let (mut moved_core, mut moved_l3) = (0, 0);
     let (remote, pieces_run) = (AtomicU64::new(0), AtomicU64::new(0));
     let cores: Vec<usize> = (0..1024)
@@ -340,6 +367,7 @@ fn main() {
     let mut body = || {
         pin.caller();
         let me = std::thread::current().id();
+        SLOT.with(|c| c.set(NEXT_SLOT.fetch_add(1, Relaxed)));
         let mut last = cpu::current();
         for r in 0..rounds {
             let warm = r >= rounds / 10;
@@ -351,6 +379,10 @@ fn main() {
             let serial_s = s.elapsed().as_secs_f64();
             let first = AtomicU64::new(u64::MAX);
             let own = AtomicU64::new(u64::MAX);
+            for a in &arrive {
+                a.store(u64::MAX, Relaxed);
+            }
+            own_count.store(0, Relaxed);
             let s = Instant::now();
             {
                 let _s = rsprobe::scope!("section");
@@ -363,6 +395,7 @@ fn main() {
                         first.fetch_min(at, Relaxed);
                     } else {
                         own.fetch_min(at, Relaxed);
+                        own_count.fetch_add(1, Relaxed);
                     }
                     if warm {
                         pieces_run.fetch_add(1, Relaxed);
@@ -372,7 +405,14 @@ fn main() {
                         // SAFETY: piece i alone writes its rows, and the serial work runs after the section.
                         unsafe { write_rows(rows, a, n, i, pieces) };
                     }
-                    ops(piece);
+                    let slot = SLOT.with(|c| {
+                        if c.get() == usize::MAX {
+                            c.set(NEXT_SLOT.fetch_add(1, Relaxed));
+                        }
+                        c.get()
+                    });
+                    arrive[slot].fetch_min(at, Relaxed);
+                    run_piece();
                 };
                 rspool::run_width(pieces, width, &f);
             }
@@ -388,6 +428,17 @@ fn main() {
                 let o = own.load(Relaxed);
                 if o != u64::MAX {
                     t_own.push(o as f64 * 1e-9);
+                }
+                let mine = SLOT.with(|c| c.get());
+                let helpers: Vec<u64> = (0..arrive.len())
+                    .filter(|&k| k != mine)
+                    .map(|k| arrive[k].load(Relaxed))
+                    .filter(|&t| t != u64::MAX)
+                    .collect();
+                helpers_ran += helpers.len();
+                own_pieces += own_count.load(Relaxed) as usize;
+                if let Some(&l) = helpers.iter().max() {
+                    t_last.push(l as f64 * 1e-9);
                 }
                 moved_core += usize::from(cores[now] != cores[last]);
                 moved_l3 += usize::from(l3s[now] != l3s[last]);
@@ -416,8 +467,9 @@ fn main() {
         }
     };
     let (start, issue) = (median(&mut t_start), median(&mut t_own));
+    let last = median(&mut t_last);
     eprintln!(
-        "threads {threads} width {width} spin {} pin {pin_s} serial {serial_s} feed {}: serial {:.1} us [{:.1}..{:.1}] (alone {:.1}), section {:.1} us [{:.1}..{:.1}] (piece alone {:.1}), start {:.2} us, issue {:.2} us, remote pieces {:.1}%, moved core {moved_core}/{n} l3 {moved_l3}/{n}, wall {wall:.2} s",
+        "threads {threads} width {width} spin {} pin {pin_s} serial {serial_s} feed {}: serial {:.1} us [{:.1}..{:.1}] (alone {:.1}), section {:.1} us [{:.1}..{:.1}] (piece alone {:.1}), start {:.2} us, issue {:.2} us, last {:.2} us, helpers {:.2}, own {:.2}, beyond {:.1} us, remote pieces {:.1}%, moved core {moved_core}/{n} l3 {moved_l3}/{n}, wall {wall:.2} s",
         spin.as_micros(),
         u8::from(feed),
         sm * 1e6,
@@ -430,6 +482,10 @@ fn main() {
         piece_alone * 1e6,
         start * 1e6,
         issue * 1e6,
+        last * 1e6,
+        helpers_ran as f64 / n as f64,
+        own_pieces as f64 / n as f64,
+        (cm - piece_alone) * 1e6,
         100.0 * remote.load(Relaxed) as f64 / pieces_run.load(Relaxed).max(1) as f64,
     );
     if let Ok(path) = std::env::var("RSPROBE_RECORD") {

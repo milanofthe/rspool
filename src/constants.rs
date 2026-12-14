@@ -41,6 +41,18 @@ pub const CALIBRATION_PIECE_NS: u64 = 5_000;
 /// queue's.
 pub const CALIBRATION_LINES: usize = 8;
 
+/// The bytes between two counters that different threads write, so that a
+/// write to one does not take the other's cache line from the other
+/// threads. Target: 128 on x86_64 (Intel's spatial prefetcher fetches
+/// 64-byte lines in pairs since Sandy Bridge) and on aarch64 (the big cores
+/// of Apple's M series have 128-byte lines), 64 elsewhere, as the
+/// `CachePadded` of crossbeam-utils has it for these targets.
+pub const CACHE_LINE: usize = if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
+    128
+} else {
+    64
+};
+
 /// How long [`Workers`](crate::Workers) keep looking for work before they
 /// sleep: longer than the serial stretch between a solver's sections, so
 /// they reach awake workers, and short enough that an idle pool costs
