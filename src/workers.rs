@@ -19,7 +19,8 @@ use crate::{lock_ignoring_poison, Dispatch, Lent, Line, Origin, Piece, Pool, Spa
 /// Work is published in an arena: the pool's own, which every thread of the
 /// pool may serve, or the arena of a scope ([`Pool::scope`]), which only
 /// `width - 1` threads beside the thread that opened it may serve at once,
-/// each holding one of its seats. A section is published once, in the
+/// each holding one of its seats (the width at most the share of the thread
+/// that opens it). A section is published once, in the
 /// arena of the thread that opens it, with a seat for each thread beyond
 /// the calling one; a thread that takes a seat claims pieces from the
 /// section's cursor until none is left. The sides of a `join` and the tasks
@@ -54,8 +55,9 @@ use crate::{lock_ignoring_poison, Dispatch, Lent, Line, Origin, Piece, Pool, Spa
 /// finds work uncovered, the one that opens it and every worker it wakes,
 /// wakes sleepers one after the other until none is uncovered, so the wakes
 /// of a wide section run on several threads at once. Work in a scope's
-/// arena counts as uncovered only beyond the threads inside it that look
-/// for work, and only up to the arena's free seats.
+/// arena counts as uncovered only beyond the threads that hold its seats
+/// and look for work, and only up to the arena's free seats; a thread
+/// takes a seat only where the arena offers one.
 ///
 /// A worker that finds no work in the pool's arena takes the next
 /// [background job](Pool::background), and at most the threads over
@@ -110,21 +112,31 @@ const OUTSIDE_QUEUE: usize = 0;
 
 thread_local! {
     static WORKER: Cell<Option<(*const Shared, usize)>> = const { Cell::new(None) };
-    static IN: Cell<(*const Shared, *const Arena)> =
-        const { Cell::new((std::ptr::null(), std::ptr::null())) };
+    static IN: Cell<*const In> = const { Cell::new(std::ptr::null()) };
 }
 
-struct In((*const Shared, *const Arena));
+struct In {
+    sh: *const Shared,
+    a: *const Arena,
+    outer: *const In,
+}
 
 impl In {
-    fn enter(sh: &Shared, a: &Arena) -> In {
-        In(IN.with(|i| i.replace((sh, a))))
-    }
-}
-
-impl Drop for In {
-    fn drop(&mut self) {
-        IN.with(|i| i.set(self.0));
+    fn within<R>(sh: &Shared, a: &Arena, f: impl FnOnce() -> R) -> R {
+        struct Leave(*const In);
+        impl Drop for Leave {
+            fn drop(&mut self) {
+                IN.with(|i| i.set(self.0));
+            }
+        }
+        let frame = In {
+            sh,
+            a,
+            outer: IN.with(Cell::get),
+        };
+        let _leave = Leave(frame.outer);
+        IN.with(|i| i.set(&frame));
+        f()
     }
 }
 
@@ -144,7 +156,7 @@ const LOOKING_BITS: u32 = 16;
 const LOOK: u64 = 1 << PENDING_BITS;
 const FREE: u64 = 1 << (PENDING_BITS + LOOKING_BITS);
 const BIAS: u64 = 1 << (PENDING_BITS - 1);
-const MOST_THREADS: usize = 1 << LOOKING_BITS;
+const MOST_THREADS: usize = (1 << LOOKING_BITS) - 1;
 
 fn free(state: u64) -> u64 {
     state / FREE
@@ -312,7 +324,7 @@ impl Arena {
         };
         let mut old = state.load(SeqCst);
         loop {
-            if free(old) == 0 || pending(old) <= 0 {
+            if demand(old) == 0 {
                 return false;
             }
             match state.compare_exchange_weak(old, old - FREE, SeqCst, SeqCst) {
@@ -378,13 +390,16 @@ impl Shared {
     }
 
     fn here(&self) -> &Arena {
-        let (sh, a) = IN.with(|i| i.get());
-        if std::ptr::eq(sh, self) {
-            // SAFETY: `IN` names an arena of this pool only inside the call that owns or serves it (`In`), and the work of this thread that reads it runs inside that call.
-            unsafe { &*a }
-        } else {
-            &self.root
+        let mut at = IN.with(Cell::get);
+        // SAFETY: `IN` and the `outer` links name frames of `In::within` on this thread's stack, each set back before its frame ends, and an arena of a frame lives for the call that owns or serves it, inside which the work of this thread that reads it runs.
+        while let Some(frame) = unsafe { at.as_ref() } {
+            if std::ptr::eq(frame.sh, self) {
+                // SAFETY: as above.
+                return unsafe { &*frame.a };
+            }
+            at = frame.outer;
         }
+        &self.root
     }
 
     fn push(&self, a: &Arena, e: Entry) {
@@ -551,10 +566,11 @@ impl Shared {
         let looking = {
             // SAFETY: a seat is held; this reference ends before it is given back.
             let c = unsafe { &*arena };
-            let _in = In::enter(self, c);
-            // SAFETY: the `Lent` of the scope's caller outlives the scope (see `Arena`).
-            crate::piece(unsafe { c.lent.as_ref() }, c.share, || {
-                self.take(c, false, stop)
+            In::within(self, c, || {
+                // SAFETY: the `Lent` of the scope's caller outlives the scope (see `Arena`).
+                crate::piece(unsafe { c.lent.as_ref() }, c.share, || {
+                    self.take(c, false, stop)
+                })
             })
         };
         // SAFETY: the seat is still held.
@@ -580,7 +596,7 @@ impl Shared {
                     }
                 }
                 None => {
-                    if !looking && a.free_seats() > 0 {
+                    if !looking && !waiting && a.free_seats() > 0 {
                         a.look(true);
                         looking = true;
                     }
@@ -662,10 +678,7 @@ impl Shared {
     }
 
     fn wait_until(&self, a: &Arena, done: impl Fn() -> bool) {
-        if self.take(a, true, &done) {
-            a.look(false);
-            self.wake_uncovered();
-        }
+        self.take(a, true, &done);
     }
 
     fn sleep(&self) -> bool {
@@ -965,7 +978,7 @@ impl Pool for Workers {
     }
 
     fn scope<'s>(&self, width: usize, body: &mut (dyn FnMut(&dyn Spawn<'s>) + Send)) {
-        let width = width.min(self.threads);
+        let width = width.min(crate::share(self.threads));
         if width < 2 {
             return crate::pool::queued(|s| body(s));
         }
@@ -986,8 +999,7 @@ impl Pool for Workers {
         );
         let slot = sh.publish(parent, Link::of(&arena), 0);
         arena.open.store(1, SeqCst);
-        {
-            let _in = In::enter(sh, &arena);
+        In::within(sh, &arena, || {
             let tasks = Tasks { sh, a: &arena };
             let spawn: &dyn Spawn<'static> = &tasks;
             // SAFETY: the tasks borrow nothing that outlives the scope beyond `'s`, and the scope returns only once every task ran.
@@ -998,7 +1010,7 @@ impl Pool for Workers {
                 arena.open.fetch_sub(1, SeqCst);
                 sh.wait_until(&arena, || arena.open.load(SeqCst) == 0);
             });
-        }
+        });
         sh.unlink(slot, Link::of(&arena));
         sh.wait_until(&arena, || {
             slot.readers.load(SeqCst) == 0 && arena.free_seats() == seats

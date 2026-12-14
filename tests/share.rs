@@ -214,13 +214,41 @@ fn section_install_join_and_task<'s>(t: &'s ThreadsInside, sp: &dyn Spawn<'s>, d
     })
 }
 
+fn tasks<'s>(t: &'s ThreadsInside, sp: &dyn Spawn<'s>) {
+    for _ in 0..if cfg!(miri) { 2 } else { 48 } {
+        sp.spawn(Box::new(move |sp: &dyn Spawn<'s>| {
+            section_install_join_and_task(t, sp, 2)
+        }));
+    }
+}
+
 fn caller(t: &ThreadsInside) {
-    let tasks = if cfg!(miri) { 2 } else { 48 };
+    t.inside(|| rspool::scope(Work::ns(f64::INFINITY), |sp| tasks(t, sp)))
+}
+
+fn caller_at_the_pool_width(t: &ThreadsInside) {
+    let lent = rspool::current().expect("lent in a piece");
+    t.inside(|| lent.scope(WIDE_POOL, |sp| tasks(t, sp)))
+}
+
+fn caller_through_another_pool(t: &ThreadsInside) {
+    let tasks = if cfg!(miri) { 2 } else { 16 };
+    let here = &rspool::current().expect("lent in a piece");
+    let other: Arc<dyn Pool> = Arc::new(Workers::new(2).expect("the other pool"));
+    let other = &other;
     t.inside(|| {
         rspool::scope(Work::ns(f64::INFINITY), |sp| {
             for _ in 0..tasks {
-                sp.spawn(Box::new(move |sp: &dyn Spawn<'_>| {
-                    section_install_join_and_task(t, sp, 2)
+                sp.spawn(Box::new(move |_: &dyn Spawn<'_>| {
+                    t.inside(|| {
+                        rspool::install(other.clone(), || {
+                            rspool::scope(Work::ns(f64::INFINITY), |_| {
+                                rspool::install_lent(here.clone(), || {
+                                    rspool::run_width(4, 4, &|_| t.inside(|| spin(1000)))
+                                })
+                            })
+                        })
+                    })
                 }));
             }
         })
@@ -228,6 +256,10 @@ fn caller(t: &ThreadsInside) {
 }
 
 fn callers(active: usize) -> Vec<ThreadsInside> {
+    callers_opening(active, caller)
+}
+
+fn callers_opening(active: usize, open: fn(&ThreadsInside)) -> Vec<ThreadsInside> {
     let seats_kept_longer_than_the_test = match cfg!(miri) {
         true => rspool::constants::SPIN,
         false => std::time::Duration::from_secs(10),
@@ -245,7 +277,7 @@ fn callers(active: usize) -> Vec<ThreadsInside> {
         rspool::run_width(pieces, pieces, &|i| {
             assert_eq!(rspool::threads(), CALLER_SHARE);
             if let Some(t) = tallies.get(i) {
-                caller(t);
+                open(t);
             }
         })
     });
@@ -280,5 +312,78 @@ fn callers_side_by_side_run_on_their_shares() {
     let rounds = if cfg!(miri) { 1 } else { 10 };
     for _ in 0..rounds {
         callers(WIDE_POOL / CALLER_SHARE).iter().for_each(bounded);
+    }
+}
+
+fn bounded_alone(open: fn(&ThreadsInside)) {
+    let rounds = if cfg!(miri) { 1 } else { 10 };
+    for _ in 0..rounds {
+        callers_opening(1, open).iter().for_each(bounded);
+    }
+}
+
+#[test]
+fn a_scope_of_the_pool_width_runs_on_the_share() {
+    bounded_alone(caller_at_the_pool_width);
+}
+
+#[test]
+fn work_opened_through_another_pool_stays_in_the_scope() {
+    bounded_alone(caller_through_another_pool);
+}
+
+fn at_once_with_owner_waiting(open: fn(&ThreadsInside)) -> usize {
+    let t = ThreadsInside::default();
+    let started = AtomicBool::new(false);
+    let pool: Arc<dyn Pool> = Arc::new(Workers::new(WIDE_POOL).expect("the workers"));
+    let lent = Lent {
+        dispatch: Dispatch::free(WIDE_POOL),
+        pool,
+    };
+    rspool::install_lent(lent, || {
+        rspool::scope(Work::ns(f64::INFINITY), |sp| {
+            let (t, started) = (&t, &started);
+            sp.spawn(Box::new(move |_: &dyn Spawn<'_>| {
+                started.store(true, SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                open(t);
+            }));
+            while !started.load(SeqCst) {
+                std::thread::yield_now();
+            }
+        })
+    });
+    t.at_once_and_in_total().0
+}
+
+fn until_a_second_thread_is_inside(t: &ThreadsInside) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    t.inside(|| {
+        while !cfg!(miri) && t.most.load(SeqCst) < 2 && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+    })
+}
+
+#[test]
+fn work_inside_a_task_takes_a_free_seat_while_the_owner_waits() {
+    let rounds = if cfg!(miri) { 1 } else { 10 };
+    for _ in 0..rounds {
+        let section = at_once_with_owner_waiting(|t| {
+            rspool::run_width(2, 2, &|_| until_a_second_thread_is_inside(t))
+        });
+        let scope = at_once_with_owner_waiting(|t| {
+            rspool::scope(Work::ns(f64::INFINITY), |sp| {
+                for _ in 0..2 {
+                    sp.spawn(Box::new(move |_: &dyn Spawn<'_>| {
+                        until_a_second_thread_is_inside(t)
+                    }));
+                }
+            })
+        });
+        if !cfg!(miri) {
+            assert_eq!(section, 2, "threads at once in a section of 2 pieces");
+            assert_eq!(scope, 2, "threads at once in a scope of 2 tasks");
+        }
     }
 }
