@@ -82,7 +82,7 @@ fn sections_nest_on_the_workers() {
                     },
                 );
             });
-            w.scope(&mut |s: &dyn Spawn<'_>| {
+            w.scope(4, &mut |s: &dyn Spawn<'_>| {
                 for _ in 0..3 {
                     let tasks = &tasks;
                     s.spawn(Box::new(move |s: &dyn Spawn<'_>| {
@@ -131,7 +131,7 @@ fn a_panic_in_a_task_or_a_side_reaches_its_section() {
     }));
     assert!(side.is_err());
     let task = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        w.scope(&mut |s: &dyn Spawn<'_>| {
+        w.scope(3, &mut |s: &dyn Spawn<'_>| {
             s.spawn(Box::new(|_: &dyn Spawn<'_>| panic!("task")));
         });
     }));

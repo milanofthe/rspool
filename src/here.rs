@@ -3,8 +3,8 @@
 //! calling thread where the work is worth a second thread, else one after
 //! the other on the calling thread.
 
-use crate::pool::{queued, Task};
-use crate::{install_shared, own_share, piece, share, with_lent, Lent, Origin, Spawn, Work};
+use crate::pool::queued;
+use crate::{install_shared, own_share, piece, share, with_lent, Origin, Spawn, Work};
 
 /// `(a(), b())`: side by side on the lent pool where two pieces of `work`
 /// are worth it there, each side a piece with half of this thread's share;
@@ -17,22 +17,24 @@ pub fn join<A: Send, B: Send>(
     with_lent(|lent| match lent {
         Some(l) if work.width(2) >= 2 => {
             let half = (share(l.pool.threads()) / 2).max(1);
-            l.join(|| piece(l, half, a), || piece(l, half, b))
+            l.join(|| piece(Some(l), half, a), || piece(Some(l), half, b))
         }
         _ => (a(), b()),
     })
 }
 
 /// `body(spawn)` and every task started through `spawn`: on the lent pool
-/// where `work` is worth a second thread there, each task a piece; else
-/// here, the tasks one after the other after `body`. A task has the share
-/// of the thread that started it, whichever thread runs it.
+/// on as many threads of this thread's share as `work` is worth there,
+/// where that is two or more; else here, the tasks one after the other
+/// after `body`. The body, the tasks and everything they open run on those
+/// threads together, and each of them with that many as its share.
 pub fn scope<'s, R: Send>(work: Work<'_>, body: impl FnOnce(&dyn Spawn<'s>) -> R + Send) -> R {
     with_lent(|lent| match lent {
-        Some(l) if work.width(usize::MAX) >= 2 => {
-            l.scope(|sp| body(&Pieces { spawn: sp, lent: l }))
-        }
-        _ => queued(body),
+        Some(l) => match work.width(usize::MAX) {
+            k if k >= 2 => l.scope(k, body),
+            _ => queued(body),
+        },
+        None => queued(body),
     })
 }
 
@@ -47,23 +49,4 @@ pub fn enter<R: Send>(work: Work<'_>, f: impl FnOnce() -> R + Send) -> R {
         }
         _ => f(),
     })
-}
-
-struct Pieces<'a, 's> {
-    spawn: &'a dyn Spawn<'s>,
-    lent: &'a Lent,
-}
-
-impl<'s> Spawn<'s> for Pieces<'_, 's> {
-    fn spawn(&self, task: Task<'s>) {
-        let (lent, share) = (self.lent.clone(), own_share());
-        self.spawn.spawn(Box::new(move |sp: &dyn Spawn<'s>| {
-            piece(&lent, share, || {
-                task(&Pieces {
-                    spawn: sp,
-                    lent: &lent,
-                })
-            })
-        }));
-    }
 }

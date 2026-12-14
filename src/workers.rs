@@ -1,34 +1,49 @@
 //! A pool of threads that steal work, kept awake across the short serial
 //! stretches between sections.
 
+use std::cell::Cell;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicPtr, AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{
+    AtomicBool, AtomicIsize, AtomicPtr, AtomicU64, AtomicUsize, Ordering::SeqCst,
+};
 use std::sync::{Arc, Condvar, Mutex};
 
 use crate::constants::{BACKGROUND_SHARE, SPIN, SPIN_YIELD_EVERY};
-use crate::{lock_ignoring_poison, Dispatch, Line, Origin, Piece, Pool, Spawn};
+use crate::{lock_ignoring_poison, Dispatch, Lent, Line, Origin, Piece, Pool, Spawn, Task};
 
 /// A pool of threads that steal work: `threads - 1` workers and the thread
 /// that starts a section, which takes part in it. A section runs on as
 /// many of them as it asks for ([`Pool::run_width`]); what that costs is
 /// measured once, when they start ([`Pool::dispatch`]).
 ///
-/// A section is published once, in the slot of the thread that opens it,
-/// with a seat for each thread beyond the calling one; a thread that takes
-/// a seat claims pieces from the section's cursor until none is left. The
-/// sides of a `join` and the tasks of a `scope` go to queues: every worker
-/// has one of its own, the threads outside the pool share one. A thread
-/// looking for work takes the newest of its own queue, else the oldest of
-/// another queue, waiting for that queue's lock where another thread holds
-/// it, else a seat of an open section, its own slot's first. A queued job
-/// goes ahead of a seat because a section's caller runs its pieces itself
-/// and closes its seats when they are claimed, while a queued task waits
-/// for a thread. A
-/// thread waiting for its section to finish keeps taking work meanwhile, so
-/// sections nest on the pool: what a piece of work opens, the waiting
-/// threads run. A waiting thread takes a seat only where the workers
-/// looking for work do not cover the open seats, so that a caller returns
-/// late from its section only where no worker was there to take the seat.
+/// Work is published in an arena: the pool's own, which every thread of the
+/// pool may serve, or the arena of a scope ([`Pool::scope`]), which only
+/// `width - 1` threads beside the thread that opened it may serve at once,
+/// each holding one of its seats. A section is published once, in the
+/// arena of the thread that opens it, with a seat for each thread beyond
+/// the calling one; a thread that takes a seat claims pieces from the
+/// section's cursor until none is left. The sides of a `join` and the tasks
+/// of a scope go to the queues of the arena: one per worker, the threads
+/// outside the pool share one. A scope's arena is published in the arena
+/// it is opened in, as a section is, so the sections, sides, tasks and
+/// scopes that its tasks open run on its seats, and the seats bound all of
+/// them together.
+///
+/// A thread looking for work in an arena takes the newest of its own queue,
+/// else the oldest of another queue, waiting for that queue's lock where
+/// another thread holds it, else a seat of an open section or arena, its
+/// own slot's first. A queued job goes ahead of a seat because a section's
+/// caller runs its pieces itself and closes its seats when they are
+/// claimed, while a queued task waits for a thread. A thread that holds a seat of a scope's arena looks for
+/// work there alone, and keeps its seat while the scope has work within
+/// [`SPIN`]; it returns the seat once the scope's tasks are done or it found
+/// no work for that long. A thread waiting for its section, side or scope
+/// to finish keeps taking work of the arena it waits in meanwhile, so work
+/// nests on the pool: what a piece of work opens, the waiting threads run.
+/// A waiting thread takes a seat only where the workers looking for work
+/// do not cover the open seats or no other thread can enter the arena, so
+/// that a caller returns late from its section only where no worker was
+/// there to take the seat.
 ///
 /// After the work runs out the workers keep looking for [`SPIN`] (as
 /// OpenMP's active wait), then sleep until work comes; so the stages of a
@@ -38,12 +53,15 @@ use crate::{lock_ignoring_poison, Dispatch, Line, Origin, Piece, Pool, Spawn};
 /// about as many workers awake as the sections take. Every thread that
 /// finds work uncovered, the one that opens it and every worker it wakes,
 /// wakes sleepers one after the other until none is uncovered, so the wakes
-/// of a wide section run on several threads at once.
+/// of a wide section run on several threads at once. Work in a scope's
+/// arena counts as uncovered only beyond the threads inside it that look
+/// for work, and only up to the arena's free seats.
 ///
-/// A worker that finds no piece of a section takes the next
+/// A worker that finds no work in the pool's arena takes the next
 /// [background job](Pool::background), and at most the threads over
-/// [`BACKGROUND_SHARE`] run jobs at once. A pool that is dropped runs the
-/// jobs still queued before its workers end.
+/// [`BACKGROUND_SHARE`] run jobs at once. A thread that holds a seat of a
+/// scope runs no job. A pool that is dropped runs the jobs still queued
+/// before its workers end.
 pub struct Workers {
     shared: Arc<Shared>,
     threads: usize,
@@ -57,7 +75,7 @@ struct Job {
     run: unsafe fn(*const ()),
 }
 
-// SAFETY: a job's data is the frame or the box of a call that returns only once the job ran: a side of a `join`, a task of a scope, or a section whose seat the job holds.
+// SAFETY: a job's data is the frame of the `join` that waits for it, which returns only once the job ran.
 unsafe impl Send for Job {}
 
 impl Job {
@@ -66,11 +84,20 @@ impl Job {
     }
 }
 
+enum Entry {
+    Side(Job),
+    Task(Task<'static>, Origin),
+}
+
+enum Work {
+    Entry(Entry),
+    Help(*const Section<'static>),
+    Serve(*const Arena),
+}
+
 struct Shared {
-    queues: Vec<Mutex<VecDeque<Job>>>,
-    open: Line<Open>,
+    root: Arena,
     idle: Line<Idle>,
-    slots: Vec<Line<Slot>>,
     shutdown: AtomicBool,
     spin: std::time::Duration,
     jobs: Mutex<VecDeque<crate::Job>>,
@@ -82,14 +109,113 @@ struct Shared {
 const OUTSIDE_QUEUE: usize = 0;
 
 thread_local! {
-    static WORKER: std::cell::Cell<Option<(*const Shared, usize)>> =
-        const { std::cell::Cell::new(None) };
+    static WORKER: Cell<Option<(*const Shared, usize)>> = const { Cell::new(None) };
+    static IN: Cell<(*const Shared, *const Arena)> =
+        const { Cell::new((std::ptr::null(), std::ptr::null())) };
 }
 
-struct Open {
-    queued: AtomicIsize,
-    seats: AtomicUsize,
+struct In((*const Shared, *const Arena));
+
+impl In {
+    fn enter(sh: &Shared, a: &Arena) -> In {
+        In(IN.with(|i| i.replace((sh, a))))
+    }
 }
+
+impl Drop for In {
+    fn drop(&mut self) {
+        IN.with(|i| i.set(self.0));
+    }
+}
+
+enum Count {
+    Pool {
+        queued: AtomicIsize,
+        seats: AtomicIsize,
+    },
+    Scope {
+        seats: AtomicIsize,
+        state: AtomicU64,
+    },
+}
+
+const PENDING_BITS: u32 = 32;
+const LOOKING_BITS: u32 = 16;
+const LOOK: u64 = 1 << PENDING_BITS;
+const FREE: u64 = 1 << (PENDING_BITS + LOOKING_BITS);
+const BIAS: u64 = 1 << (PENDING_BITS - 1);
+const MOST_THREADS: usize = 1 << LOOKING_BITS;
+
+fn free(state: u64) -> u64 {
+    state / FREE
+}
+
+fn looking(state: u64) -> i64 {
+    ((state % FREE) / LOOK) as i64
+}
+
+fn pending(state: u64) -> i64 {
+    (state % LOOK) as i64 - BIAS as i64
+}
+
+fn demand(state: u64) -> isize {
+    let uncovered = (pending(state) - looking(state)).max(0) as u64;
+    free(state).min(uncovered) as isize
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Part {
+    Queued,
+    Seats,
+}
+
+#[repr(C)]
+struct Link {
+    older: AtomicPtr<Link>,
+    kind: Kind,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Section,
+    Arena,
+}
+
+impl Link {
+    fn new(kind: Kind) -> Link {
+        Link {
+            older: AtomicPtr::new(std::ptr::null_mut()),
+            kind,
+        }
+    }
+
+    fn of<T>(entry: &T) -> *mut Link {
+        entry as *const T as *mut Link
+    }
+}
+
+#[repr(C)]
+struct Arena {
+    link: Link,
+    queues: Box<[Mutex<VecDeque<Entry>>]>,
+    slots: Box<[Line<Slot>]>,
+    count: Line<Count>,
+    parent: *const Arena,
+    seats: u64,
+    open: AtomicUsize,
+    panic: Panic,
+    lent: *const Lent,
+    share: usize,
+}
+
+// SAFETY: `parent` is the arena a scope's arena is published in, which
+// outlives it (the scope runs inside work of the parent, which waits for
+// it), and `lent` is the `Lent` lent where the scope was opened, which the
+// call that lends it holds until after the scope returned. Both are only
+// read. The tasks in the queues are `Send`.
+unsafe impl Send for Arena {}
+// SAFETY: as above.
+unsafe impl Sync for Arena {}
 
 struct Idle {
     spinning: AtomicUsize,
@@ -99,9 +225,148 @@ struct Idle {
 }
 
 struct Slot {
-    newest: AtomicPtr<Section<'static>>,
+    newest: AtomicPtr<Link>,
     readers: AtomicUsize,
     links: Mutex<()>,
+}
+
+impl Slot {
+    fn new() -> Line<Slot> {
+        Line(Slot {
+            newest: AtomicPtr::new(std::ptr::null_mut()),
+            readers: AtomicUsize::new(0),
+            links: Mutex::new(()),
+        })
+    }
+}
+
+impl Arena {
+    fn new(
+        threads: usize,
+        slots: usize,
+        count: Count,
+        parent: *const Arena,
+        seats: u64,
+        lent: *const Lent,
+        share: usize,
+    ) -> Arena {
+        Arena {
+            link: Link::new(Kind::Arena),
+            queues: (0..threads).map(|_| Mutex::new(VecDeque::new())).collect(),
+            slots: (0..slots).map(|_| Slot::new()).collect(),
+            count: Line(count),
+            parent,
+            seats,
+            open: AtomicUsize::new(0),
+            panic: Mutex::new(None),
+            lent,
+            share,
+        }
+    }
+
+    fn queued(&self) -> isize {
+        match &*self.count {
+            Count::Pool { queued, .. } => queued.load(SeqCst),
+            Count::Scope { seats, state } => {
+                pending(state.load(SeqCst)) as isize - seats.load(SeqCst)
+            }
+        }
+    }
+
+    fn seats_open(&self) -> bool {
+        match &*self.count {
+            Count::Pool { seats, .. } | Count::Scope { seats, .. } => seats.load(SeqCst) > 0,
+        }
+    }
+
+    fn add(&self, d: isize, part: Part) {
+        match &*self.count {
+            Count::Pool { queued, seats } => {
+                match part {
+                    Part::Queued => queued,
+                    Part::Seats => seats,
+                }
+                .fetch_add(d, SeqCst);
+            }
+            Count::Scope { seats, state } => {
+                if part == Part::Seats {
+                    seats.fetch_add(d, SeqCst);
+                }
+                let step = d as i64 as u64;
+                let old = state.fetch_add(step, SeqCst);
+                Self::pass_on(self.parent, demand(old.wrapping_add(step)) - demand(old));
+            }
+        }
+    }
+
+    fn pass_on(parent: *const Arena, d: isize) {
+        if d != 0 {
+            // SAFETY: the parent outlives its children (see `Arena`).
+            unsafe { &*parent }.add(d, Part::Seats);
+        }
+    }
+
+    fn take_seat(&self) -> bool {
+        let Count::Scope { state, .. } = &*self.count else {
+            return false;
+        };
+        let mut old = state.load(SeqCst);
+        loop {
+            if free(old) == 0 || pending(old) <= 0 {
+                return false;
+            }
+            match state.compare_exchange_weak(old, old - FREE, SeqCst, SeqCst) {
+                Ok(_) => break,
+                Err(now) => old = now,
+            }
+        }
+        Self::pass_on(self.parent, demand(old - FREE) - demand(old));
+        true
+    }
+
+    fn look(&self, looking: bool) {
+        let Count::Scope { state, .. } = &*self.count else {
+            return;
+        };
+        let step = if looking { LOOK } else { LOOK.wrapping_neg() };
+        let old = state.fetch_add(step, SeqCst);
+        Self::pass_on(self.parent, demand(old.wrapping_add(step)) - demand(old));
+    }
+
+    unsafe fn return_seat(arena: *const Arena, looking: bool) {
+        // SAFETY: the caller holds a seat, so the arena lives until the increment below gives it back, after which its owner may return; no reference to it but the one to the atomic `state`, which may dangle once the increment is done, lives past that.
+        let (parent, count) = unsafe { ((*arena).parent, &(*arena).count.0) };
+        let Count::Scope { state, .. } = count else {
+            return;
+        };
+        let step = if looking { FREE - LOOK } else { FREE };
+        let old = state.fetch_add(step, SeqCst);
+        Self::pass_on(parent, demand(old + step) - demand(old));
+    }
+
+    fn free_seats(&self) -> u64 {
+        match &*self.count {
+            Count::Pool { .. } => self.seats,
+            Count::Scope { state, .. } => free(state.load(SeqCst)),
+        }
+    }
+
+    fn run_task(&self, sh: &Shared, task: Task<'static>, origin: Origin) {
+        origin.run(|| catch(&self.panic, || task(&Tasks { sh, a: self })));
+        self.open.fetch_sub(1, SeqCst);
+    }
+}
+
+struct Tasks<'a> {
+    sh: &'a Shared,
+    a: &'a Arena,
+}
+
+impl Spawn<'static> for Tasks<'_> {
+    fn spawn(&self, task: Task<'static>) {
+        self.a.open.fetch_add(1, SeqCst);
+        self.sh.push(self.a, Entry::Task(task, Origin::here()));
+    }
 }
 
 impl Shared {
@@ -112,134 +377,238 @@ impl Shared {
         }
     }
 
-    fn push(&self, job: Job) {
-        lock_ignoring_poison(&self.queues[self.own()]).push_back(job);
-        self.open.queued.fetch_add(1, SeqCst);
+    fn here(&self) -> &Arena {
+        let (sh, a) = IN.with(|i| i.get());
+        if std::ptr::eq(sh, self) {
+            // SAFETY: `IN` names an arena of this pool only inside the call that owns or serves it (`In`), and the work of this thread that reads it runs inside that call.
+            unsafe { &*a }
+        } else {
+            &self.root
+        }
+    }
+
+    fn push(&self, a: &Arena, e: Entry) {
+        lock_ignoring_poison(&a.queues[self.own()]).push_back(e);
+        a.add(1, Part::Queued);
         self.wake_uncovered();
     }
 
-    fn retract(&self, job: Job) -> bool {
-        let mut q = lock_ignoring_poison(&self.queues[self.own()]);
-        let at = q.iter().rposition(|j| std::ptr::eq(j.data, job.data));
+    fn retract(&self, a: &Arena, job: Job) -> bool {
+        let mut q = lock_ignoring_poison(&a.queues[self.own()]);
+        let at = q
+            .iter()
+            .rposition(|e| matches!(e, Entry::Side(j) if std::ptr::eq(j.data, job.data)));
         let found = at.and_then(|i| q.remove(i)).is_some();
         drop(q);
         if found {
-            self.open.queued.fetch_sub(1, SeqCst);
+            a.add(-1, Part::Queued);
         }
         found
     }
 
-    fn publish(&self, section: &Section<'_>) -> &Slot {
-        let slot = &self.slots[self.own()];
-        self.open
-            .seats
-            .fetch_add(section.seats.load(SeqCst), SeqCst);
+    fn publish<'a>(&self, a: &'a Arena, me: *mut Link, seats: usize) -> &'a Slot {
+        let slot = &a.slots[self.own() % a.slots.len()];
+        a.add(seats as isize, Part::Seats);
         {
             let _links = lock_ignoring_poison(&slot.links);
-            section.older.store(slot.newest.load(SeqCst), SeqCst);
-            slot.newest.store(section.erased(), SeqCst);
+            // SAFETY: the caller's section or arena, alive for this call.
+            unsafe { &*me }
+                .older
+                .store(slot.newest.load(SeqCst), SeqCst);
+            slot.newest.store(me, SeqCst);
         }
         self.wake_uncovered();
         slot
     }
 
-    fn close(&self, slot: &Slot, section: &Section<'_>, seats: usize) -> usize {
-        let open = section.seats.swap(0, SeqCst);
-        self.open.seats.fetch_sub(open, SeqCst);
+    fn unlink(&self, slot: &Slot, me: *mut Link) {
         let _links = lock_ignoring_poison(&slot.links);
-        let (me, older) = (section.erased(), section.older.load(SeqCst));
+        // SAFETY: the caller's section or arena, alive for this call.
+        let older = unsafe { &*me }.older.load(SeqCst);
         if slot.newest.load(SeqCst) == me {
             slot.newest.store(older, SeqCst);
         } else {
             let mut at = slot.newest.load(SeqCst);
-            // SAFETY: a caller unlinks its section under `links` before it returns, so under `links` every section in the list is alive.
-            while let Some(s) = unsafe { at.as_ref() } {
-                if s.older.load(SeqCst) == me {
-                    s.older.store(older, SeqCst);
+            // SAFETY: an owner unlinks its section or arena under `links` before it returns, so under `links` every link in the list is alive.
+            while let Some(l) = unsafe { at.as_ref() } {
+                if l.older.load(SeqCst) == me {
+                    l.older.store(older, SeqCst);
                     break;
                 }
-                at = s.older.load(SeqCst);
+                at = l.older.load(SeqCst);
             }
         }
+    }
+
+    fn close(&self, a: &Arena, slot: &Slot, section: &Section<'_>, seats: usize) -> usize {
+        let open = section.seats.swap(0, SeqCst);
+        a.add(-(open as isize), Part::Seats);
+        self.unlink(slot, Link::of(section));
         seats - open
     }
 
-    fn seat(&self, slot: &Slot) -> Option<Job> {
+    fn seat(&self, a: &Arena, slot: &Slot) -> Option<Work> {
         if slot.newest.load(SeqCst).is_null() {
             return None;
         }
         slot.readers.fetch_add(1, SeqCst);
         let mut at = slot.newest.load(SeqCst);
         let mut seated = None;
-        // SAFETY: the lifetime of a section on its caller's stack. The caller
-        // links it into the slot of its thread's queue, which holds the
-        // sections whose seats are open, newest first, and unlinks it under
-        // `links` once its own claims reach the last piece. A thread reads a
-        // section reached through the list only while it counts in `readers`,
-        // and takes a seat by a decrement of the section's `seats` there. The
-        // caller sets `seats` to zero, which fixes the seats taken, unlinks the
-        // section, and returns only once it has seen `readers` at zero and as
-        // many helpers `left` as seats were taken. A thread that read the
-        // section without a seat counted in `readers` until it stopped, so it
-        // has stopped by then, and a helper's increment of `left` is its last
-        // touch.
+        // SAFETY: a link is the first field of a `repr(C)` section or arena,
+        // and the list holds pointers to all of it (`Link::of`), as its
+        // `kind` says. The lifetime of a section or a scope's arena on its
+        // owner's stack. The owner links it into a slot of the arena it
+        // opens it in, which holds the sections and arenas whose seats are
+        // open, newest first, and unlinks it under `links` once no more of
+        // its seats can be taken (a section's claims reached its last piece,
+        // a scope's tasks are done). A thread reads an entry reached through
+        // the list only while it counts in `readers`, and takes a seat by a
+        // decrement of the section's `seats` or the arena's free seats
+        // there. A section's owner sets `seats` to zero, which fixes the
+        // seats taken; an arena's owner waits for its work to be done, after
+        // which no seat can be taken (a seat is taken only with work
+        // pending). The owner unlinks the entry and returns only once it
+        // has seen `readers` at zero and every seat taken given back (a
+        // section's helpers `left`, an arena's free seats). A thread that
+        // read the entry without a seat counted in `readers` until it
+        // stopped, so it has stopped by then, and the increment of `left`
+        // or of the free seats is a seated thread's last touch.
         //
-        // `readers` also counts the threads that read other sections of the
+        // `readers` also counts the threads that read other entries of the
         // slot, the slot of the threads outside the pool included. Each counts
-        // for one walk of the list, at most as long as the sections open in
-        // the slot, so a caller returns late by such a walk, or by the time a
+        // for one walk of the list, at most as long as the entries open in
+        // the slot, so an owner returns late by such a walk, or by the time a
         // thread stays preempted inside it. With 8 threads on 2 cores, nested
         // sections of 5 us pieces, these waits took 0.6 ms of a 0.66 s run,
         // and the waits for helpers to leave 350 ms.
-        while let Some(s) = unsafe { at.as_ref() } {
-            if s.take_seat() {
-                seated = Some(Job {
-                    data: at as *const (),
-                    run: Section::help,
-                });
-                break;
+        while let Some(l) = unsafe { at.as_ref() } {
+            match l.kind {
+                Kind::Section => {
+                    let s = at as *const Section<'static>;
+                    if unsafe { &*s }.take_seat() {
+                        a.add(-1, Part::Seats);
+                        seated = Some(Work::Help(s));
+                        break;
+                    }
+                }
+                Kind::Arena => {
+                    let c = at as *const Arena;
+                    if unsafe { &*c }.take_seat() {
+                        seated = Some(Work::Serve(c));
+                        break;
+                    }
+                }
             }
-            at = s.older.load(SeqCst);
+            at = l.older.load(SeqCst);
         }
         slot.readers.fetch_sub(1, SeqCst);
-        if seated.is_some() {
-            self.open.seats.fetch_sub(1, SeqCst);
-        }
         seated
     }
 
-    fn find(&self, waiting: bool) -> Option<Job> {
+    fn find(&self, a: &Arena, waiting: bool) -> Option<Work> {
         let own = self.own();
-        let n = self.queues.len();
+        let n = a.queues.len();
         let pop = |q: usize| {
-            if self.open.queued.load(SeqCst) == 0 {
+            if a.queued() <= 0 {
                 return None;
             }
             // https://github.com/milanofthe/rspool/issues/40 (1.4): a thief waits for a held lock.
-            let mut queue = lock_ignoring_poison(&self.queues[q]);
-            let job = match q == own {
+            let mut queue = lock_ignoring_poison(&a.queues[q]);
+            let e = match q == own {
                 true => queue.pop_back(),
                 false => queue.pop_front(),
             };
             drop(queue);
-            let job = job?;
-            self.open.queued.fetch_sub(1, SeqCst);
-            Some(job)
+            let e = e?;
+            a.add(-1, Part::Queued);
+            Some(Work::Entry(e))
         };
-        let seats_open = || self.open.seats.load(SeqCst) > 0 && (!waiting || self.uncovered());
+        let seats_open = || a.seats_open() && (!waiting || a.free_seats() == 0 || self.uncovered());
+        let m = a.slots.len();
         // https://github.com/milanofthe/rspool/issues/40 (1.4)
         pop(own)
             .or_else(|| (1..n).find_map(|d| pop((own + d) % n)))
             .or_else(|| {
                 seats_open()
-                    .then(|| (0..n).find_map(|d| self.seat(&self.slots[(own + d) % n])))
+                    .then(|| (0..m).find_map(|d| self.seat(a, &a.slots[(own + d) % m])))
                     .flatten()
             })
     }
 
+    unsafe fn run(&self, w: Work, a: &Arena, stop: &dyn Fn() -> bool) {
+        match w {
+            // SAFETY: the `join` that owns a side returns only once it ran.
+            Work::Entry(Entry::Side(job)) => unsafe { job.execute() },
+            Work::Entry(Entry::Task(task, origin)) => a.run_task(self, task, origin),
+            // SAFETY: a seat of the section is held (see `seat`).
+            Work::Help(s) => unsafe { Section::help(s) },
+            // SAFETY: a seat of the arena is held (see `seat`).
+            Work::Serve(c) => unsafe { self.serve(c, stop) },
+        }
+    }
+
+    unsafe fn serve(&self, arena: *const Arena, stop: &dyn Fn() -> bool) {
+        let looking = {
+            // SAFETY: a seat is held; this reference ends before it is given back.
+            let c = unsafe { &*arena };
+            let _in = In::enter(self, c);
+            // SAFETY: the `Lent` of the scope's caller outlives the scope (see `Arena`).
+            crate::piece(unsafe { c.lent.as_ref() }, c.share, || {
+                self.take(c, false, stop)
+            })
+        };
+        // SAFETY: the seat is still held.
+        unsafe { Arena::return_seat(arena, looking) };
+        self.wake_uncovered();
+    }
+
+    fn take(&self, a: &Arena, waiting: bool, done: &dyn Fn() -> bool) -> bool {
+        let (mut idle, mut looking) = (0u32, false);
+        let mut since = rsprobe::Instant::now();
+        while !done() {
+            match self.find(a, waiting) {
+                Some(w) => {
+                    if looking {
+                        a.look(false);
+                        looking = false;
+                        self.wake_uncovered();
+                    }
+                    // SAFETY: found in `a`, which this thread waits in or serves.
+                    unsafe { self.run(w, a, done) };
+                    if !waiting {
+                        since = rsprobe::Instant::now();
+                    }
+                }
+                None => {
+                    if !looking {
+                        a.look(true);
+                        looking = true;
+                    }
+                    if !waiting && (a.open.load(SeqCst) == 0 || since.elapsed() >= self.spin) {
+                        break;
+                    }
+                    idle += 1;
+                    if idle.is_multiple_of(SPIN_YIELD_EVERY) {
+                        std::thread::yield_now();
+                    } else {
+                        std::hint::spin_loop();
+                    }
+                }
+            }
+        }
+        looking
+    }
+
+    fn published(&self) -> (isize, isize) {
+        let Count::Pool { queued, seats } = &*self.root.count else {
+            unreachable!("the pool's arena counts as a pool")
+        };
+        (queued.load(SeqCst), seats.load(SeqCst))
+    }
+
     fn uncovered(&self) -> bool {
-        let seats = self.open.seats.load(SeqCst) as isize;
-        self.open.queued.load(SeqCst) + seats > self.idle.spinning.load(SeqCst) as isize
+        let (queued, seats) = self.published();
+        queued + seats > self.idle.spinning.load(SeqCst) as isize
     }
 
     fn wake(&self, needed: impl Fn() -> bool) -> bool {
@@ -290,21 +659,10 @@ impl Shared {
         self.wake(|| self.job_due());
     }
 
-    fn wait_until(&self, done: impl Fn() -> bool) {
-        let mut idle = 0u32;
-        while !done() {
-            match self.find(true) {
-                // SAFETY: the call that owns a job's data returns only once the job ran.
-                Some(job) => unsafe { job.execute() },
-                None => {
-                    idle += 1;
-                    if idle.is_multiple_of(SPIN_YIELD_EVERY) {
-                        std::thread::yield_now();
-                    } else {
-                        std::hint::spin_loop();
-                    }
-                }
-            }
+    fn wait_until(&self, a: &Arena, done: impl Fn() -> bool) {
+        if self.take(a, true, &done) {
+            a.look(false);
+            self.wake_uncovered();
         }
     }
 
@@ -317,7 +675,8 @@ impl Shared {
                 *woken -= 1;
                 return true;
             }
-            let due = self.open.queued.load(SeqCst) > 0 || self.open.seats.load(SeqCst) > 0;
+            let (queued, seats) = self.published();
+            let due = queued > 0 || seats > 0;
             if due || self.job_due() || self.shutdown.load(SeqCst) {
                 self.idle.sleepers.fetch_sub(1, SeqCst);
                 self.idle.spinning.fetch_add(1, SeqCst);
@@ -343,10 +702,10 @@ impl Shared {
                 }
                 return;
             }
-            if let Some(job) = self.find(false) {
+            if let Some(w) = self.find(&self.root, false) {
                 self.stop_looking();
-                // SAFETY: the call that owns a job's data returns only once the job ran.
-                unsafe { job.execute() };
+                // SAFETY: found in the pool's arena.
+                unsafe { self.run(w, &self.root, &|| false) };
                 self.idle.spinning.fetch_add(1, SeqCst);
                 since = rsprobe::Instant::now();
                 continue;
@@ -389,22 +748,19 @@ fn resume(slot: Panic) {
     }
 }
 
+#[repr(C)]
 struct Section<'a> {
+    link: Link,
     f: &'a Piece<'a>,
     n: usize,
     next: Line<AtomicUsize>,
     seats: Line<AtomicUsize>,
     left: AtomicUsize,
-    older: AtomicPtr<Section<'static>>,
     panic: Panic,
     origin: Origin,
 }
 
 impl Section<'_> {
-    fn erased(&self) -> *mut Section<'static> {
-        self as *const Section<'_> as *mut Section<'static>
-    }
-
     fn take_seat(&self) -> bool {
         let mut open = self.seats.load(SeqCst);
         while open > 0 {
@@ -429,9 +785,9 @@ impl Section<'_> {
         }
     }
 
-    unsafe fn help(data: *const ()) {
-        // SAFETY: `data` is a section whose seat this helper holds, so it lives until this helper's increment of `left`, the last touch (see `Shared::seat`).
-        let section = unsafe { &*(data as *const Section<'_>) };
+    unsafe fn help(section: *const Section<'static>) {
+        // SAFETY: a section whose seat this helper holds, so it lives until this helper's increment of `left`, the last touch (see `Shared::seat`).
+        let section = unsafe { &*section };
         section.origin.run(|| section.take());
         section.left.fetch_add(1, SeqCst);
     }
@@ -459,51 +815,9 @@ impl SideJob<'_> {
     }
 }
 
-struct ScopeJob<'p> {
-    shared: &'p Shared,
-    open: AtomicUsize,
-    panic: Panic,
-}
-
-struct TaskJob<'s> {
-    scope: *const ScopeJob<'s>,
-    task: Box<dyn FnOnce(&dyn Spawn<'s>) + Send + 's>,
-    origin: Origin,
-}
-
-impl<'s> Spawn<'s> for ScopeJob<'s> {
-    fn spawn(&self, task: Box<dyn FnOnce(&dyn Spawn<'s>) + Send + 's>) {
-        self.open.fetch_add(1, SeqCst);
-        let boxed = Box::new(TaskJob {
-            scope: self as *const ScopeJob<'s>,
-            task,
-            origin: Origin::here(),
-        });
-        self.shared.push(Job {
-            data: Box::into_raw(boxed) as *const (),
-            run: TaskJob::run,
-        });
-    }
-}
-
-impl TaskJob<'_> {
-    unsafe fn run(data: *const ()) {
-        // SAFETY: `data` is a boxed `TaskJob` from `spawn`, taken from its queue once.
-        let TaskJob {
-            scope,
-            task,
-            origin,
-        } = *unsafe { Box::from_raw(data as *mut TaskJob<'_>) };
-        // SAFETY: the scope waits for this task, so it lives until `open` is decremented, the last touch.
-        let scope = unsafe { &*scope };
-        origin.run(|| catch(&scope.panic, || task(scope)));
-        scope.open.fetch_sub(1, SeqCst);
-    }
-}
-
 impl Workers {
-    /// A pool of `threads` threads (the caller one of them), waiting
-    /// [`SPIN`] for work before they sleep.
+    /// A pool of `threads` threads (the caller one of them, at most 65536),
+    /// waiting [`SPIN`] for work before they sleep.
     ///
     /// # Errors
     /// The error of [`std::thread::Builder::spawn`] if a worker thread cannot
@@ -512,33 +826,33 @@ impl Workers {
         Self::with_spin(threads, SPIN)
     }
 
-    /// [`new`](Self::new) with the workers waiting `spin` for work.
+    /// [`new`](Self::new) with the workers waiting `spin` for work, and a
+    /// thread keeping its seat of a scope that long without work.
     ///
     /// # Errors
     /// As [`new`](Self::new).
     pub fn with_spin(threads: usize, spin: std::time::Duration) -> std::io::Result<Self> {
-        let threads = threads.max(1);
-        let shared = Arc::new(Shared {
-            queues: (0..threads).map(|_| Mutex::new(VecDeque::new())).collect(),
-            open: Line(Open {
+        let threads = threads.clamp(1, MOST_THREADS);
+        let root = Arena::new(
+            threads,
+            threads,
+            Count::Pool {
                 queued: AtomicIsize::new(0),
-                seats: AtomicUsize::new(0),
-            }),
+                seats: AtomicIsize::new(0),
+            },
+            std::ptr::null(),
+            threads as u64 - 1,
+            std::ptr::null(),
+            crate::WHOLE_POOL,
+        );
+        let shared = Arc::new(Shared {
+            root,
             idle: Line(Idle {
                 spinning: AtomicUsize::new(0),
                 sleepers: AtomicUsize::new(0),
                 woken: Mutex::new(0),
                 wake: Condvar::new(),
             }),
-            slots: (0..threads)
-                .map(|_| {
-                    Line(Slot {
-                        newest: AtomicPtr::new(std::ptr::null_mut()),
-                        readers: AtomicUsize::new(0),
-                        links: Mutex::new(()),
-                    })
-                })
-                .collect(),
             shutdown: AtomicBool::new(false),
             spin,
             jobs: Mutex::new(VecDeque::new()),
@@ -585,18 +899,19 @@ impl Pool for Workers {
             return;
         }
         let sh = &*self.shared;
+        let a = sh.here();
         let helpers = (n - 1).min(width - 1);
         let section = Section {
+            link: Link::new(Kind::Section),
             f,
             n,
             next: Line(AtomicUsize::new(0)),
             seats: Line(AtomicUsize::new(helpers)),
             left: AtomicUsize::new(0),
-            older: AtomicPtr::new(std::ptr::null_mut()),
             panic: Mutex::new(None),
             origin: Origin::here(),
         };
-        let slot = sh.publish(&section);
+        let slot = sh.publish(a, Link::of(&section), helpers);
         section.take();
         let mut wait_start_if_recorded = None;
         rsprobe::time!(DEBUG, "wait", {
@@ -607,8 +922,10 @@ impl Pool for Workers {
             section.next.load(SeqCst) >= n,
             "a piece is left for a helper"
         );
-        let taken = sh.close(slot, &section, helpers);
-        sh.wait_until(|| slot.readers.load(SeqCst) == 0 && section.left.load(SeqCst) == taken);
+        let taken = sh.close(a, slot, &section, helpers);
+        sh.wait_until(a, || {
+            slot.readers.load(SeqCst) == 0 && section.left.load(SeqCst) == taken
+        });
         if let Some(t) = wait_start_if_recorded {
             rsprobe::time!(DEBUG, "wait", t.elapsed().as_nanos());
         }
@@ -622,6 +939,7 @@ impl Pool for Workers {
             return;
         }
         let sh = &*self.shared;
+        let arena = sh.here();
         let side = SideJob {
             f: Mutex::new(Some(b)),
             done: AtomicBool::new(false),
@@ -632,30 +950,58 @@ impl Pool for Workers {
             data: &side as *const SideJob<'_> as *const (),
             run: SideJob::run,
         };
-        sh.push(job);
+        sh.push(arena, Entry::Side(job));
         let first: Panic = Mutex::new(None);
         catch(&first, a);
-        if sh.retract(job) {
+        if sh.retract(arena, job) {
             side.call_once();
         } else {
-            sh.wait_until(|| side.done.load(SeqCst));
+            sh.wait_until(arena, || side.done.load(SeqCst));
         }
         resume(first);
         resume(side.panic);
     }
 
-    fn scope<'s>(&self, body: &mut (dyn FnMut(&dyn Spawn<'s>) + Send)) {
-        let scope = ScopeJob {
-            shared: &self.shared,
-            open: AtomicUsize::new(0),
-            panic: Mutex::new(None),
-        };
-        // SAFETY: the tasks borrow nothing that outlives the scope beyond `'s`, and the scope returns only once every task ran.
-        let spawn: &ScopeJob<'s> =
-            unsafe { std::mem::transmute::<&ScopeJob<'_>, &ScopeJob<'s>>(&scope) };
-        catch(&scope.panic, || body(spawn));
-        self.shared.wait_until(|| scope.open.load(SeqCst) == 0);
-        resume(scope.panic);
+    fn scope<'s>(&self, width: usize, body: &mut (dyn FnMut(&dyn Spawn<'s>) + Send)) {
+        let width = width.min(self.threads);
+        if width < 2 {
+            return crate::pool::queued(|s| body(s));
+        }
+        let sh = &*self.shared;
+        let parent = sh.here();
+        let seats = width as u64 - 1;
+        let arena = Arena::new(
+            self.threads,
+            1,
+            Count::Scope {
+                seats: AtomicIsize::new(0),
+                state: AtomicU64::new(seats * FREE + BIAS),
+            },
+            parent,
+            seats,
+            crate::lent_here(),
+            width,
+        );
+        let slot = sh.publish(parent, Link::of(&arena), 0);
+        arena.open.store(1, SeqCst);
+        {
+            let _in = In::enter(sh, &arena);
+            let tasks = Tasks { sh, a: &arena };
+            let spawn: &dyn Spawn<'static> = &tasks;
+            // SAFETY: the tasks borrow nothing that outlives the scope beyond `'s`, and the scope returns only once every task ran.
+            let spawn: &dyn Spawn<'s> =
+                unsafe { std::mem::transmute::<&dyn Spawn<'static>, &dyn Spawn<'s>>(spawn) };
+            crate::piece(None, width, || {
+                catch(&arena.panic, || body(spawn));
+                arena.open.fetch_sub(1, SeqCst);
+                sh.wait_until(&arena, || arena.open.load(SeqCst) == 0);
+            });
+        }
+        sh.unlink(slot, Link::of(&arena));
+        sh.wait_until(&arena, || {
+            slot.readers.load(SeqCst) == 0 && arena.free_seats() == seats
+        });
+        resume(arena.panic);
     }
 
     fn background(&self, job: crate::Job, ahead: bool) {
@@ -718,9 +1064,16 @@ mod tests {
                             w.run_width(5, 2 + (c + r) % 3, &|i| {
                                 w.run_width(3, 2, &|j| maybe_panic((c + r + i + j) % 7 == 0));
                                 w.join(&mut || {}, &mut || maybe_panic((r + i) % 5 == 0));
-                                w.scope(&mut |s: &dyn Spawn<'_>| {
-                                    s.spawn(Box::new(move |_: &dyn Spawn<'_>| {
-                                        maybe_panic((c + i) % 3 == 0)
+                                w.scope(2 + (r + i) % 2, &mut |s: &dyn Spawn<'_>| {
+                                    s.spawn(Box::new(move |s: &dyn Spawn<'_>| {
+                                        w.run_width(3, 2, &|_| ());
+                                        w.join(&mut || {}, &mut || {});
+                                        w.scope(2, &mut |s: &dyn Spawn<'_>| {
+                                            s.spawn(Box::new(|_: &dyn Spawn<'_>| ()));
+                                        });
+                                        s.spawn(Box::new(move |_: &dyn Spawn<'_>| {
+                                            maybe_panic((c + i) % 3 == 0)
+                                        }));
                                     }));
                                 });
                             });
@@ -740,13 +1093,20 @@ mod tests {
         while sh.idle.sleepers.load(SeqCst) < w.threads - 1 {
             std::thread::yield_now();
         }
-        assert_eq!(sh.open.seats.load(SeqCst), 0, "open seats");
-        for slot in &sh.slots {
+        let Count::Pool { queued, seats } = &*sh.root.count else {
+            unreachable!()
+        };
+        assert_eq!(seats.load(SeqCst), 0, "open seats");
+        for slot in sh.root.slots.iter() {
             assert!(slot.newest.load(SeqCst).is_null(), "a section linked");
             assert_eq!(slot.readers.load(SeqCst), 0, "readers");
         }
-        assert_eq!(sh.open.queued.load(SeqCst), 0, "queued");
-        assert!(sh.queues.iter().all(|q| lock_ignoring_poison(q).is_empty()));
+        assert_eq!(queued.load(SeqCst), 0, "queued");
+        assert!(sh
+            .root
+            .queues
+            .iter()
+            .all(|q| lock_ignoring_poison(q).is_empty()));
         assert_eq!(sh.idle.spinning.load(SeqCst), 0, "spinning");
         assert_eq!(*lock_ignoring_poison(&sh.idle.woken), 0, "woken");
         assert_eq!(sh.jobs_queued.load(SeqCst), 0, "jobs queued");

@@ -57,10 +57,7 @@
 //! - `scope`: ns per empty task, best of 7, for tasks spawned from the
 //!   scope's body (`fan`) and for a chain in which each task spawns the
 //!   next. On the pool (`scope` with infinite work, so it goes wide), then
-//!   with the pool dropped on a pool of one: `rspool::scope` there, which
-//!   runs serially (`serial`), and `Pool::scope` of one `Workers` thread
-//!   called directly (`queue`), which runs the tasks through the pool's
-//!   queue without the lent pool's wrapper.
+//!   on a pool of one, where `rspool::scope` runs serially (`serial`).
 //! - `join`: ns per join of a balanced recursion of `depth` levels, best of
 //!   7: the plain recursion without joins, joins with half the pool's break
 //!   even as work (serial) on the calling thread alone and in every piece of
@@ -581,11 +578,8 @@ fn main() {
         if runs("scope") {
             let one: Arc<dyn rspool::Pool> =
                 Arc::new(rspool::Workers::new(1).expect("the pool of one"));
-            rspool::install(one.clone(), || {
+            rspool::install(one, || {
                 scopes("threads 1 serial", tasks, &wide_scope);
-            });
-            scopes("threads 1 queue", tasks, &|sc| {
-                rspool::Pool::scope(&*one, &mut |s: &dyn rspool::Spawn<'_>| sc(s))
             });
         }
         if runs("serial") {

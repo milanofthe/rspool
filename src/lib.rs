@@ -27,6 +27,16 @@
 //! everything runs serially on its piece's thread; inside a narrower one,
 //! the idle threads go to the pieces' own sections.
 //!
+//! The threads that a piece has, its share, bound its work: no work of a
+//! piece runs on more threads at once than its share, counting its own
+//! thread, the pieces of its sections, the sides of its joins, the tasks of
+//! its scopes, everything those open in turn, and the threads that wait
+//! inside any of them; also where other threads of the pool are idle. The
+//! pieces of a section and the sides of a join divide the share; the tasks
+//! of a scope, whose number is open, run on the seats of the scope's arena
+//! ([`Workers`]), which bound them and everything they open together. A
+//! host that wants more threads used lends a larger share.
+//!
 //! Every result is the same however a section runs: no piece's arithmetic
 //! may depend on how its pieces are scheduled or how many threads run them.
 //!
@@ -126,13 +136,19 @@ impl Lent {
         (a.finish(|f| f()), b.finish(|f| f()))
     }
 
-    /// `body(spawn)`, run by the pool's [`Pool::scope`], returning once it
-    /// and every task it started ran; if the pool did not run `body`, on the
-    /// calling thread after, its tasks one after the other after it. A panic
-    /// of `body` reaches the caller; one of a task, as the pool passes it on.
-    pub fn scope<'s, R: Send>(&self, body: impl FnOnce(&dyn Spawn<'s>) -> R + Send) -> R {
+    /// `body(spawn)`, run by the pool's [`Pool::scope`] on at most `width`
+    /// threads, returning once it and every task it started ran; if the
+    /// pool did not run `body`, on the calling thread after, its tasks one
+    /// after the other after it. A panic of `body` reaches the caller; one
+    /// of a task, as the pool passes it on.
+    pub fn scope<'s, R: Send>(
+        &self,
+        width: usize,
+        body: impl FnOnce(&dyn Spawn<'s>) -> R + Send,
+    ) -> R {
         let mut body = Once::Ready(body);
-        self.pool.scope(&mut |s: &dyn Spawn<'s>| body.run(|f| f(s)));
+        self.pool
+            .scope(width, &mut |s: &dyn Spawn<'s>| body.run(|f| f(s)));
         body.finish(pool::queued)
     }
 }
@@ -140,7 +156,6 @@ impl Lent {
 thread_local! {
     static CURRENT: Cell<*const Lent> = const { Cell::new(std::ptr::null()) };
     static SHARE: Cell<usize> = const { Cell::new(WHOLE_POOL) };
-    static PIECES_RUNNING: Cell<u32> = const { Cell::new(0) };
 }
 
 pub(crate) const WHOLE_POOL: usize = 0;
@@ -179,13 +194,19 @@ pub(crate) fn counted(k: usize) {
 /// Run `f` with `pool` lent: the sections `f` opens run on it, as wide as
 /// its [`Pool::dispatch`] makes them worth. The previous one comes back when
 /// `f` returns (or unwinds).
+///
+/// Inside work that has a share of a pool (a piece of a section, a side of
+/// a `join`, a task of a scope), `f` keeps that share: `install` changes
+/// which pool and which section cost are lent, never how many threads the
+/// work may use, and work that `f` opens on the pool that the share is of
+/// stays inside the scope it runs in.
 pub fn install<R>(pool: Arc<dyn Pool>, f: impl FnOnce() -> R) -> R {
     install_lent(Lent::new(pool), f)
 }
 
 /// [`install`] with the section cost given.
 pub fn install_lent<R>(lent: Lent, f: impl FnOnce() -> R) -> R {
-    install_shared(&lent, WHOLE_POOL, f)
+    install_shared(&lent, own_share(), f)
 }
 
 pub(crate) fn install_shared<R>(lent: &Lent, share: usize, f: impl FnOnce() -> R) -> R {
@@ -219,9 +240,8 @@ pub fn is_lent() -> bool {
     !CURRENT.with(Cell::get).is_null()
 }
 
-/// Whether this thread is running a piece of a section.
-pub fn in_piece() -> bool {
-    PIECES_RUNNING.with(|p| p.get()) > 0
+pub(crate) fn lent_here() -> *const Lent {
+    CURRENT.with(Cell::get)
 }
 
 pub(crate) fn share(threads: usize) -> usize {
@@ -235,16 +255,11 @@ pub(crate) fn own_share() -> usize {
     SHARE.with(|s| s.get())
 }
 
-pub(crate) fn piece<R>(lent: &Lent, inner: usize, f: impl FnOnce() -> R) -> R {
-    struct Leave;
-    impl Drop for Leave {
-        fn drop(&mut self) {
-            PIECES_RUNNING.with(|p| p.set(p.get() - 1));
-        }
-    }
-    PIECES_RUNNING.with(|p| p.set(p.get() + 1));
-    let _leave = Leave;
-    with_lent(|here| install_shared(here.unwrap_or(lent), inner, f))
+pub(crate) fn piece<R>(lent: Option<&Lent>, inner: usize, f: impl FnOnce() -> R) -> R {
+    with_lent(|here| match here.or(lent) {
+        Some(l) => install_shared(l, inner, f),
+        None => f(),
+    })
 }
 
 pub(crate) fn with_dispatch<R>(f: impl FnOnce(&Dispatch) -> R) -> R {
@@ -273,7 +288,7 @@ pub fn run_width(n: usize, k: usize, f: &Piece<'_>) {
             let k = k.min(n).min(cap).max(1);
             let inner = (cap / k).max(1);
             section(n, k, f, || {
-                l.pool.run_width(n, k, &|i| piece(l, inner, || f(i)))
+                l.pool.run_width(n, k, &|i| piece(Some(l), inner, || f(i)))
             });
         }
         _ => section(n, 1, f, || ()),
