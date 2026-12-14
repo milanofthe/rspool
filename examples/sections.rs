@@ -9,8 +9,8 @@
 //! Keys (defaults in brackets):
 //! - `threads`: the pool's threads [8]
 //! - `cases`: the cases to run, comma separated
-//!   [section,scope,join,steal,tail]; `costs`, `choice` and `stream` run
-//!   only when named
+//!   [section,scope,join,steal,tail,forest,serial]; `costs`, `choice` and
+//!   `stream` run only when named
 //! - `widths`: the widths of `section`, `choice` and `stream`: `pow2` for
 //!   2, 4, 8, ... and the pool's threads, `all` for every width, `none`
 //!   for none (`choice` then times only the width the dispatch gives) [pow2]
@@ -32,6 +32,8 @@
 //! - `tasks`: tasks per scope [200000]
 //! - `depth`: the depth of the recursion of joins, `2^depth - 1` joins [18]
 //! - `steal_ms`: how long the case `steal` runs [2000]
+//! - `trees`: the trees of the case `forest` [20]
+//! - `calls`: the calls per timing of the case `serial` [1000000]
 //!
 //! Cases, in this order:
 //! - `costs`: what a section costs on `k` threads for every `k` as the lent
@@ -75,6 +77,16 @@
 //!   of 200 us and then 100 us on the piece's thread. The wall time against
 //!   the work over the threads and against the longest chain, and the threads
 //!   busy on average.
+//! - `forest` (sections inside the tasks of a scope, the shape of a sparse
+//!   factorization's task tree): a binary tree of 32767 tasks of 2 us, a
+//!   task spawned once both of its children ran, the leaves from the scope's
+//!   body; every 64th task opens a section of as many pieces of 20 us as the
+//!   pool has threads (`ranges` with infinite work) while the other threads
+//!   run tasks. The wall time per tree (median and 10/90 percentiles over the
+//!   trees) against the work over the threads, and the time of a section on
+//!   the thread that opened it.
+//! - `serial`: ns per call of a kernel of 16 items through `chunks_mut` with a
+//!   `Serial` pool lent, the path every section of a one-thread run takes.
 
 mod common;
 
@@ -365,6 +377,101 @@ fn tail(threads: usize) {
     );
 }
 
+struct Tree {
+    pending: Vec<AtomicUsize>,
+    task: Duration,
+    every: usize,
+    width: usize,
+    piece: Duration,
+    sections: Mutex<Vec<f64>>,
+}
+
+fn tree_node<'s>(sc: &dyn rspool::Spawn<'s>, i: usize, tree: &'s Tree) {
+    busy(tree.task);
+    if i.is_multiple_of(tree.every) {
+        let t = Instant::now();
+        rspool::ranges(tree.width, rspool::Work::ns(f64::INFINITY), |r| {
+            r.for_each(|_| busy(tree.piece))
+        });
+        let us = t.elapsed().as_secs_f64() * 1e6;
+        tree.sections.lock().unwrap().push(us);
+    }
+    if i > 0 {
+        let parent = (i - 1) / 2;
+        if tree.pending[parent].fetch_sub(1, Relaxed) == 1 {
+            sc.spawn(Box::new(move |sc: &dyn rspool::Spawn<'s>| {
+                tree_node(sc, parent, tree)
+            }));
+        }
+    }
+}
+
+fn forest(threads: usize, rounds: usize) {
+    let _s = rsprobe::scope!("forest");
+    let (height, task_us, every, piece_us) = (15, 2, 64, 20);
+    let nodes = (1usize << height) - 1;
+    let leaves = nodes / 2..nodes;
+    let mut walls = Vec::new();
+    let mut sections = Vec::new();
+    for _ in 0..rounds {
+        let tree = Tree {
+            pending: (0..nodes)
+                .map(|i| AtomicUsize::new(if i < leaves.start { 2 } else { 0 }))
+                .collect(),
+            task: us(task_us),
+            every,
+            width: threads,
+            piece: us(piece_us),
+            sections: Mutex::new(Vec::new()),
+        };
+        let tree = &tree;
+        let t = Instant::now();
+        rspool::scope(rspool::Work::ns(f64::INFINITY), |sc| {
+            for leaf in leaves.clone() {
+                sc.spawn(Box::new(move |sc: &dyn rspool::Spawn<'_>| {
+                    tree_node(sc, leaf, tree)
+                }));
+            }
+        });
+        walls.push(t.elapsed().as_secs_f64() * 1e3);
+        sections.extend(tree.sections.lock().unwrap().drain(..));
+    }
+    let per_tree = sections.len() / rounds;
+    let work_ms = (nodes as u64 * task_us + (per_tree * threads) as u64 * piece_us) as f64 * 1e-3;
+    let [m, lo, hi] = quantiles(&mut walls);
+    let [s, slo, shi] = quantiles(&mut sections);
+    eprintln!(
+        "forest threads {threads}: wall {m:.2} ms [{lo:.2}..{hi:.2}] (work/threads {:.2} ms), sections {s:.1} us [{slo:.1}..{shi:.1}] ({per_tree} per tree of {nodes} tasks of {task_us} us, {threads} pieces of {piece_us} us, {piece_us} us on all threads, {} us alone)",
+        work_ms / threads as f64,
+        piece_us * threads as u64,
+    );
+}
+
+#[inline(never)]
+fn small_kernel(x: &mut [f64], y: &[f64]) {
+    rspool::chunks_mut(x, 1, rspool::Work::ns(f64::INFINITY), |i, part| {
+        for (o, &v) in part.iter_mut().zip(&y[i..]) {
+            *o = o.mul_add(0.5, v);
+        }
+    });
+}
+
+fn serial(calls: usize) {
+    let _s = rsprobe::scope!("serial");
+    let (x, y) = (vec![1.0; 16], vec![0.25; 16]);
+    let ns = least_ns_per_item(calls, &|| {
+        let mut x = x.clone();
+        for _ in 0..calls {
+            small_kernel(std::hint::black_box(&mut x), &y);
+        }
+        std::hint::black_box(&x);
+    });
+    eprintln!(
+        "serial: {ns:.1} ns per call of a kernel of {} items through `chunks_mut` on `Serial` (best of 7, {calls} calls)",
+        y.len()
+    );
+}
+
 fn main() {
     let args: Vec<(String, String)> = std::env::args()
         .skip(1)
@@ -388,7 +495,7 @@ fn main() {
             .collect()
     };
     let whole = |v: Vec<f64>| -> Vec<u64> { v.into_iter().map(|x| x as u64).collect() };
-    let cases = get("cases", "section,scope,join,steal,tail");
+    let cases = get("cases", "section,scope,join,steal,tail,forest,serial");
     let runs = |c: &str| cases.split(',').any(|x| x == c);
     let widths: Vec<usize> = match get("widths", "pow2").as_str() {
         "all" => (2..=threads).collect(),
@@ -411,6 +518,8 @@ fn main() {
     let tasks = num("tasks", "200000") as usize;
     let depth = num("depth", "18") as u32;
     let steal_for = Duration::from_millis(num("steal_ms", "2000"));
+    let trees = num("trees", "20") as usize;
+    let calls = num("calls", "1000000") as usize;
 
     let ctx = rsprobe::Context::builder()
         .threshold(rsprobe::Level::DEBUG)
@@ -465,6 +574,9 @@ fn main() {
             if runs("tail") {
                 tail(threads);
             }
+            if runs("forest") {
+                forest(threads, trees);
+            }
         });
         if runs("scope") {
             let one: Arc<dyn rspool::Pool> =
@@ -475,6 +587,9 @@ fn main() {
             scopes("threads 1 queue", tasks, &|sc| {
                 rspool::Pool::scope(&*one, &mut |s: &dyn rspool::Spawn<'_>| sc(s))
             });
+        }
+        if runs("serial") {
+            rspool::install(Arc::new(rspool::Serial), || serial(calls));
         }
     }
     if let Ok(path) = std::env::var("RSPROBE_RECORD") {
