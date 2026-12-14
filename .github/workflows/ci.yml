@@ -7,17 +7,14 @@ on:
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, falllow, cpu-8, mem-8]
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
       - uses: milanofthe/negentropy@v1.20.0
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
-          targets: wasm32-unknown-unknown
+      - run: rustup target add wasm32-unknown-unknown
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --all-features -- -D warnings
       - run: cargo test --all-features
@@ -26,13 +23,12 @@ jobs:
       - run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
       - run: cargo build --target wasm32-unknown-unknown
   miri:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, falllow, cpu-2, mem-4]
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly
-        with:
-          components: miri, rust-src
-      - run: cargo miri test --lib --test held --test results --test allocations --test probe --test share --test workers
+      - run: rustup toolchain install nightly --profile minimal --component miri,rust-src
+      - run: cargo +nightly miri test --lib --test held --test results --test allocations --test probe --test share --test workers
         env:
           MIRIFLAGS: -Zmiri-ignore-leaks
+          RUSTC_WRAPPER: ""
