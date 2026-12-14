@@ -564,7 +564,7 @@ impl Shared {
 
     fn take(&self, a: &Arena, waiting: bool, done: &dyn Fn() -> bool) -> bool {
         let (mut idle, mut looking) = (0u32, false);
-        let mut since = rsprobe::Instant::now();
+        let mut since = (!waiting).then(rsprobe::Instant::now);
         while !done() {
             match self.find(a, waiting) {
                 Some(w) => {
@@ -576,16 +576,18 @@ impl Shared {
                     // SAFETY: found in `a`, which this thread waits in or serves.
                     unsafe { self.run(w, a, done) };
                     if !waiting {
-                        since = rsprobe::Instant::now();
+                        since = Some(rsprobe::Instant::now());
                     }
                 }
                 None => {
-                    if !looking {
+                    if !looking && a.free_seats() > 0 {
                         a.look(true);
                         looking = true;
                     }
-                    if !waiting && (a.open.load(SeqCst) == 0 || since.elapsed() >= self.spin) {
-                        break;
+                    if let Some(since) = &since {
+                        if a.open.load(SeqCst) == 0 || since.elapsed() >= self.spin {
+                            break;
+                        }
                     }
                     idle += 1;
                     if idle.is_multiple_of(SPIN_YIELD_EVERY) {
