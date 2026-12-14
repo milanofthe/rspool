@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicPtr, AtomicUsize, Ordering::SeqCst};
-use std::sync::{Arc, Condvar, Mutex, TryLockError};
+use std::sync::{Arc, Condvar, Mutex};
 
 use crate::constants::{BACKGROUND_SHARE, SPIN, SPIN_YIELD_EVERY};
 use crate::{lock_ignoring_poison, Dispatch, Line, Origin, Piece, Pool, Spawn};
@@ -19,7 +19,8 @@ use crate::{lock_ignoring_poison, Dispatch, Line, Origin, Piece, Pool, Spawn};
 /// sides of a `join` and the tasks of a `scope` go to queues: every worker
 /// has one of its own, the threads outside the pool share one. A thread
 /// looking for work takes the newest of its own queue, else a seat of an
-/// open section, its own slot's first, else the oldest of another queue. A
+/// open section, its own slot's first, else the oldest of another queue,
+/// waiting for that queue's lock where another thread holds it. A
 /// thread waiting for its section to finish keeps taking work meanwhile, so
 /// sections nest on the pool: what a piece of work opens, the waiting
 /// threads run. A waiting thread takes a seat only where the workers
@@ -211,15 +212,14 @@ impl Shared {
             if self.open.queued.load(SeqCst) == 0 {
                 return None;
             }
-            let job = if q == own {
-                lock_ignoring_poison(&self.queues[q]).pop_back()
-            } else {
-                match self.queues[q].try_lock() {
-                    Ok(mut queue) => queue.pop_front(),
-                    Err(TryLockError::Poisoned(e)) => e.into_inner().pop_front(),
-                    Err(TryLockError::WouldBlock) => None,
-                }
-            }?;
+            // https://github.com/milanofthe/rspool/issues/40 (1.4): a thief waits for a held lock.
+            let mut queue = lock_ignoring_poison(&self.queues[q]);
+            let job = match q == own {
+                true => queue.pop_back(),
+                false => queue.pop_front(),
+            };
+            drop(queue);
+            let job = job?;
             self.open.queued.fetch_sub(1, SeqCst);
             Some(job)
         };
