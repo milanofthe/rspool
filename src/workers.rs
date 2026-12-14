@@ -18,9 +18,12 @@ use crate::{lock_ignoring_poison, Dispatch, Line, Origin, Piece, Pool, Spawn};
 /// a seat claims pieces from the section's cursor until none is left. The
 /// sides of a `join` and the tasks of a `scope` go to queues: every worker
 /// has one of its own, the threads outside the pool share one. A thread
-/// looking for work takes the newest of its own queue, else a seat of an
-/// open section, its own slot's first, else the oldest of another queue,
-/// waiting for that queue's lock where another thread holds it. A
+/// looking for work takes the newest of its own queue, else the oldest of
+/// another queue, waiting for that queue's lock where another thread holds
+/// it, else a seat of an open section, its own slot's first. A queued job
+/// goes ahead of a seat because a section's caller runs its pieces itself
+/// and closes its seats when they are claimed, while a queued task waits
+/// for a thread. A
 /// thread waiting for its section to finish keeps taking work meanwhile, so
 /// sections nest on the pool: what a piece of work opens, the waiting
 /// threads run. A waiting thread takes a seat only where the workers
@@ -224,13 +227,14 @@ impl Shared {
             Some(job)
         };
         let seats_open = || self.open.seats.load(SeqCst) > 0 && (!waiting || self.uncovered());
+        // https://github.com/milanofthe/rspool/issues/40 (1.4)
         pop(own)
+            .or_else(|| (1..n).find_map(|d| pop((own + d) % n)))
             .or_else(|| {
                 seats_open()
                     .then(|| (0..n).find_map(|d| self.seat(&self.slots[(own + d) % n])))
                     .flatten()
             })
-            .or_else(|| (1..n).find_map(|d| pop((own + d) % n)))
     }
 
     fn uncovered(&self) -> bool {
