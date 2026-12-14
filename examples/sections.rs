@@ -1,26 +1,57 @@
 //! What sections, the tasks of a scope and joins cost on a pool of a given
-//! size, with its workers awake, and how nested sections share it. The
-//! record (level DEBUG) goes to the file named by `RSPROBE_RECORD`, one line
-//! per case to stderr.
+//! size, with its workers awake or after a pause, how nested sections share
+//! it, which width is fastest for a given work, and how a streaming kernel
+//! scales with the width. The record (level DEBUG) goes to the file named by
+//! `RSPROBE_RECORD`, one line per case to stderr.
 //!
 //!     cargo run --release --example sections -- threads=12 [key=value ...]
 //!
 //! Keys (defaults in brackets):
 //! - `threads`: the pool's threads [8]
+//! - `cases`: the cases to run, comma separated
+//!   [section,scope,join,steal,tail]; `costs`, `choice` and `stream` run
+//!   only when named
+//! - `widths`: the widths of `section`, `choice` and `stream`: `pow2` for
+//!   2, 4, 8, ... and the pool's threads, `all` for every width, `none`
+//!   for none (`choice` then times only the width the dispatch gives) [pow2]
+//! - `pause_us`: the serial work on the calling thread before each section
+//!   of `section` and `choice`, comma separated; 0 finds the workers awake,
+//!   more than `SPIN` asleep [0]
 //! - `piece_us`: the busy times of a section's pieces, comma separated
 //!   [0,5,50]
 //! - `rounds`: timed sections per width and busy time, after a quarter as
 //!   many untimed [4000]
+//! - `pools`: further pools of `threads` built one after the other by
+//!   `costs` [0]
+//! - `work_us`: the serial work of the sections of `choice`, comma
+//!   separated [1,3,10,30,100,1000]
+//! - `pieces`: the pieces of a section of `choice` [threads]
+//! - `choice_ms`: about the time `choice` spends per work and width; never
+//!   more than `rounds` sections [50]
+//! - `stream_mb`: the size of each of the two arrays of `stream` [512]
 //! - `tasks`: tasks per scope [200000]
 //! - `depth`: the depth of the recursion of joins, `2^depth - 1` joins [18]
 //! - `steal_ms`: how long the case `steal` runs [2000]
 //!
 //! Cases, in this order:
-//! - `section`: per busy time and width `k`, the time of `run_width(k, k)`
+//! - `costs`: what a section costs on `k` threads for every `k` as the lent
+//!   pool's dispatch has it (measured when the pool started) and its break
+//!   even, then the same for `pools` further pools.
+//! - `section`: per pause, busy time and width `k`, the time of
+//!   `run_width(k, k)`
 //!   with `k` pieces of that busy time less the time of one piece alone,
 //!   median and 10/90 percentiles over the rounds, and the pieces per
 //!   section that ran on the calling thread (`own`, one where every helper
 //!   took a piece).
+//! - `choice`: per pause and work, the time of a section of `pieces` equal
+//!   pieces of that work in total (busy by a count of steps, not the clock)
+//!   on every width of `widths` and on one thread, median and 10/90
+//!   percentiles; then the fastest of them, and the width the lent pool's
+//!   dispatch gives the work with the time of the section run at it
+//!   (`Work::run`).
+//! - `stream`: per width `k`, the time of a dot product of two arrays of
+//!   `stream_mb` each, cut into `k` pieces of one range each (median of 10),
+//!   and the bandwidth it reads at.
 //! - `scope`: ns per empty task, best of 7, for tasks spawned from the
 //!   scope's body (`fan`) and for a chain in which each task spawns the
 //!   next. On the pool (`scope` with infinite work, so it goes wide), then
@@ -47,7 +78,7 @@
 
 mod common;
 
-use common::{busy, quantiles};
+use common::{busy, quantiles, Steps};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -56,12 +87,14 @@ fn us(x: u64) -> Duration {
     Duration::from_micros(x)
 }
 
-fn us_per_call(rounds: usize, f: &mut dyn FnMut()) -> Vec<f64> {
+fn us_per_call(rounds: usize, pause: Duration, f: &mut dyn FnMut()) -> Vec<f64> {
     for _ in 0..rounds / 4 {
+        busy(pause);
         f();
     }
     (0..rounds)
         .map(|_| {
+            busy(pause);
             let t = Instant::now();
             f();
             t.elapsed().as_secs_f64() * 1e6
@@ -116,35 +149,120 @@ fn on_share(n: usize, f: &rspool::Piece<'_>) {
     rspool::run_width(n, rspool::threads(), f)
 }
 
-fn sections(threads: usize, piece_us: &[u64], rounds: usize) {
+fn sections(threads: usize, widths: &[usize], pauses: &[u64], piece_us: &[u64], rounds: usize) {
     let _s = rsprobe::scope!("sections");
-    let widths: Vec<usize> = (1..)
-        .map(|e| 1usize << e)
-        .take_while(|&k| k < threads)
-        .chain([threads])
-        .collect();
     let me = std::thread::current().id();
-    for &p in piece_us {
-        let piece = us(p);
-        let alone = quantiles(&mut us_per_call(rounds, &mut || busy(piece)))[0];
-        for &k in &widths {
-            let own = AtomicUsize::new(0);
-            let f = |_: usize| {
-                if std::thread::current().id() == me {
-                    own.fetch_add(1, Relaxed);
+    for &pause in pauses {
+        for &p in piece_us {
+            let piece = us(p);
+            let alone = quantiles(&mut us_per_call(rounds, us(pause), &mut || busy(piece)))[0];
+            for &k in widths {
+                let own = AtomicUsize::new(0);
+                let f = |_: usize| {
+                    if std::thread::current().id() == me {
+                        own.fetch_add(1, Relaxed);
+                    }
+                    busy(piece);
+                };
+                let mut t = us_per_call(rounds, us(pause), &mut || rspool::run_width(k, k, &f));
+                let [m, lo, hi] = quantiles(&mut t);
+                eprintln!(
+                    "section threads {threads} pause {pause} us piece {p} us (alone {alone:.2}) k {k}: +{:.2} us [{:.2}..{:.2}], own {:.2}",
+                    m - alone,
+                    lo - alone,
+                    hi - alone,
+                    own.load(Relaxed) as f64 / (rounds + rounds / 4) as f64,
+                );
+            }
+        }
+    }
+}
+
+fn costs(label: &str, d: &rspool::Dispatch) {
+    let c: Vec<String> = (2..=d.threads())
+        .map(|k| format!("{:.3}", d.cost(k) * 1e-3))
+        .collect();
+    eprintln!(
+        "costs {label}: break even {:.3} us, cost(k) in us for k from 2: {}",
+        d.break_even() * 1e-3,
+        c.join(" ")
+    );
+}
+
+struct Choice<'a> {
+    threads: usize,
+    widths: &'a [usize],
+    pauses: &'a [u64],
+    work_us: &'a [f64],
+    pieces: usize,
+    rounds: usize,
+    budget: Duration,
+}
+
+fn choice(c: &Choice<'_>, steps: &Steps) {
+    let _s = rsprobe::scope!("choice");
+    let d = rspool::dispatch();
+    let p = c.pieces;
+    for &pause in c.pauses {
+        for &w in c.work_us {
+            let rounds =
+                ((c.budget.as_secs_f64() * 1e6 / (w + pause as f64)) as usize).clamp(1, c.rounds);
+            let piece_ns = w * 1e3 / p as f64;
+            let f = |_: usize| steps.run(piece_ns);
+            let mut best = (0, f64::INFINITY);
+            for k in std::iter::once(1).chain(c.widths.iter().copied().filter(|&k| k <= p)) {
+                let mut t = us_per_call(rounds, us(pause), &mut || rspool::run_width(p, k, &f));
+                let [m, lo, hi] = quantiles(&mut t);
+                eprintln!(
+                    "choice threads {} pause {pause} us work {w} us pieces {p} k {k}: {m:.3} us [{lo:.3}..{hi:.3}]",
+                    c.threads
+                );
+                if m < best.1 {
+                    best = (k, m);
                 }
-                busy(piece);
-            };
-            let mut t = us_per_call(rounds, &mut || rspool::run_width(k, k, &f));
+            }
+            let chosen = d.width(w * 1e3, p);
+            let work = rspool::Work::ns(w * 1e3);
+            let mut t = us_per_call(rounds, us(pause), &mut || work.run(p, &f));
             let [m, lo, hi] = quantiles(&mut t);
             eprintln!(
-                "section threads {threads} piece {p} us (alone {alone:.2}) k {k}: +{:.2} us [{:.2}..{:.2}], own {:.2}",
-                m - alone,
-                lo - alone,
-                hi - alone,
-                own.load(Relaxed) as f64 / (rounds + rounds / 4) as f64,
+                "choice threads {} pause {pause} us work {w} us pieces {p}: fastest k {} ({:.3} us), dispatch k {chosen}: {m:.3} us [{lo:.3}..{hi:.3}]",
+                c.threads, best.0, best.1
             );
         }
+    }
+}
+
+fn stream(threads: usize, widths: &[usize], mb: usize) {
+    let _s = rsprobe::scope!("stream");
+    let n = (mb << 20) / std::mem::size_of::<f64>();
+    let x: Vec<f64> = (0..n).map(|i| (i % 7) as f64).collect();
+    let y: Vec<f64> = (0..n).map(|i| (i % 5) as f64).collect();
+    let dot = |r: std::ops::Range<usize>| {
+        let mut s = [0.0f64; 8];
+        for (a, b) in x[r.clone()]
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .zip(y[r].as_chunks::<8>().0)
+        {
+            for j in 0..8 {
+                s[j] += a[j] * b[j];
+            }
+        }
+        s.iter().sum::<f64>()
+    };
+    for k in std::iter::once(1).chain(widths.iter().copied()) {
+        let mut t = us_per_call(10, Duration::ZERO, &mut || {
+            rspool::run_width(k, k, &|i| {
+                std::hint::black_box(dot(n * i / k..n * (i + 1) / k));
+            })
+        });
+        let [m, lo, hi] = quantiles(&mut t);
+        eprintln!(
+            "stream threads {threads} k {k}: {m:.0} us [{lo:.0}..{hi:.0}], {:.1} GB/s",
+            (2 * n * std::mem::size_of::<f64>()) as f64 / m * 1e-3
+        );
     }
 }
 
@@ -263,10 +381,32 @@ fn main() {
     };
     let num = |k: &str, d: &str| -> u64 { get(k, d).parse().expect("a number") };
     let threads = num("threads", "8") as usize;
-    let piece_us: Vec<u64> = get("piece_us", "0,5,50")
-        .split(',')
-        .map(|p| p.parse().expect("busy times in us"))
-        .collect();
+    let list = |k: &str, d: &str| -> Vec<f64> {
+        get(k, d)
+            .split(',')
+            .map(|v| v.parse().expect("comma separated numbers"))
+            .collect()
+    };
+    let whole = |v: Vec<f64>| -> Vec<u64> { v.into_iter().map(|x| x as u64).collect() };
+    let cases = get("cases", "section,scope,join,steal,tail");
+    let runs = |c: &str| cases.split(',').any(|x| x == c);
+    let widths: Vec<usize> = match get("widths", "pow2").as_str() {
+        "all" => (2..=threads).collect(),
+        "pow2" => (1..)
+            .map(|e| 1usize << e)
+            .take_while(|&k| k < threads)
+            .chain([threads])
+            .collect(),
+        "none" => Vec::new(),
+        w => panic!("widths={w}: pow2, all or none"),
+    };
+    let pauses = whole(list("pause_us", "0"));
+    let piece_us = whole(list("piece_us", "0,5,50"));
+    let pools = num("pools", "0") as usize;
+    let work_us = list("work_us", "1,3,10,30,100,1000");
+    let pieces = num("pieces", &threads.to_string()) as usize;
+    let budget = Duration::from_millis(num("choice_ms", "50"));
+    let stream_mb = num("stream_mb", "512") as usize;
     let rounds = num("rounds", "4000") as usize;
     let tasks = num("tasks", "200000") as usize;
     let depth = num("depth", "18") as u32;
@@ -288,20 +428,54 @@ fn main() {
         let pool: Arc<dyn rspool::Pool> =
             Arc::new(rspool::Workers::new(threads).expect("the worker threads"));
         rspool::install(pool, || {
-            sections(threads, &piece_us, rounds);
-            scopes(&format!("threads {threads}"), tasks, &wide_scope);
-            join_costs(threads, depth);
-            steal(threads, steal_for);
-            tail(threads);
+            if runs("costs") {
+                costs("lent pool", &rspool::dispatch());
+                for i in 0..pools {
+                    let w = rspool::Workers::new(threads).expect("the worker threads");
+                    costs(&format!("pool {i}"), &rspool::Pool::dispatch(&w));
+                }
+            }
+            if runs("section") {
+                sections(threads, &widths, &pauses, &piece_us, rounds);
+            }
+            if runs("choice") {
+                let c = Choice {
+                    threads,
+                    widths: &widths,
+                    pauses: &pauses,
+                    work_us: &work_us,
+                    pieces,
+                    rounds,
+                    budget,
+                };
+                choice(&c, &Steps::measured());
+            }
+            if runs("stream") {
+                stream(threads, &widths, stream_mb);
+            }
+            if runs("scope") {
+                scopes(&format!("threads {threads}"), tasks, &wide_scope);
+            }
+            if runs("join") {
+                join_costs(threads, depth);
+            }
+            if runs("steal") {
+                steal(threads, steal_for);
+            }
+            if runs("tail") {
+                tail(threads);
+            }
         });
-        let one: Arc<dyn rspool::Pool> =
-            Arc::new(rspool::Workers::new(1).expect("the pool of one"));
-        rspool::install(one.clone(), || {
-            scopes("threads 1 serial", tasks, &wide_scope);
-        });
-        scopes("threads 1 queue", tasks, &|sc| {
-            rspool::Pool::scope(&*one, &mut |s: &dyn rspool::Spawn<'_>| sc(s))
-        });
+        if runs("scope") {
+            let one: Arc<dyn rspool::Pool> =
+                Arc::new(rspool::Workers::new(1).expect("the pool of one"));
+            rspool::install(one.clone(), || {
+                scopes("threads 1 serial", tasks, &wide_scope);
+            });
+            scopes("threads 1 queue", tasks, &|sc| {
+                rspool::Pool::scope(&*one, &mut |s: &dyn rspool::Spawn<'_>| sc(s))
+            });
+        }
     }
     if let Ok(path) = std::env::var("RSPROBE_RECORD") {
         std::fs::write(path, ctx.record().to_string()).expect("the record written");
