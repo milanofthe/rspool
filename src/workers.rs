@@ -518,7 +518,6 @@ impl Shared {
                 Kind::Section => {
                     let s = at as *const Section<'static>;
                     if unsafe { &*s }.take_seat() {
-                        a.add(-1, Part::Seats);
                         seated = Some(Work::Help(s));
                         break;
                     }
@@ -534,6 +533,9 @@ impl Shared {
             at = l.older.load(SeqCst);
         }
         slot.readers.fetch_sub(1, SeqCst);
+        if let Some(Work::Help(_)) = seated {
+            a.add(-1, Part::Seats);
+        }
         seated
     }
 
