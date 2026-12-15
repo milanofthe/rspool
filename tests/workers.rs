@@ -218,7 +218,7 @@ fn a_queued_task_goes_ahead_of_a_seat() {
     let caller = std::thread::current().id();
     let flags: [AtomicBool; 4] = std::array::from_fn(|_| AtomicBool::new(false));
     let [worker_holds_a_task, task_and_seat_are_open, task_ran, seat_came_first] = &flags;
-    w.scope(&mut |s: &dyn Spawn<'_>| {
+    w.scope(2, &mut |s: &dyn Spawn<'_>| {
         s.spawn(Box::new(move |_: &dyn Spawn<'_>| {
             worker_holds_a_task.store(true, SeqCst);
             until(task_and_seat_are_open);
