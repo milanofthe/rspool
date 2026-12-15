@@ -271,7 +271,6 @@ impl Slot {
 impl Arena {
     fn new(
         threads: usize,
-        slots: usize,
         count: Count,
         parent: *const Arena,
         seats: u64,
@@ -282,7 +281,7 @@ impl Arena {
         Arena {
             link: Link::new(Kind::Arena),
             queues: (0..threads).map(|_| Mutex::new(VecDeque::new())).collect(),
-            slots: (0..slots).map(|_| Slot::new()).collect(),
+            slots: (0..threads).map(|_| Slot::new()).collect(),
             count: Line(count),
             parent,
             seats,
@@ -440,7 +439,7 @@ impl Shared {
     }
 
     fn publish<'a>(&self, a: &'a Arena, me: *mut Link, seats: usize) -> &'a Slot {
-        let slot = &a.slots[self.own() % a.slots.len()];
+        let slot = &a.slots[self.own()];
         a.add(seats as isize, Part::Seats);
         {
             let _links = lock_ignoring_poison(&slot.links);
@@ -557,13 +556,12 @@ impl Shared {
             Some(Work::Entry(e))
         };
         let seats_open = || a.seats_open() && (!waiting || a.free_seats() == 0 || self.uncovered());
-        let m = a.slots.len();
         // https://github.com/milanofthe/rspool/issues/40 (1.4)
         pop(own)
             .or_else(|| (1..n).find_map(|d| pop((own + d) % n)))
             .or_else(|| {
                 seats_open()
-                    .then(|| (0..m).find_map(|d| self.seat(a, &a.slots[(own + d) % m])))
+                    .then(|| (0..n).find_map(|d| self.seat(a, &a.slots[(own + d) % n])))
                     .flatten()
             })
     }
@@ -870,7 +868,6 @@ impl Workers {
         let threads = threads.clamp(1, MOST_THREADS);
         let root = Arena::new(
             threads,
-            threads,
             Count::Pool {
                 queued: AtomicIsize::new(0),
                 seats: AtomicIsize::new(0),
@@ -1010,7 +1007,6 @@ impl Pool for Workers {
         let seats = width as u64 - 1;
         let arena = Arena::new(
             self.threads,
-            1,
             Count::Scope {
                 seats: AtomicIsize::new(0),
                 state: AtomicU64::new(seats * FREE + BIAS),
@@ -1092,7 +1088,6 @@ mod tests {
     fn a_thread_takes_a_seat_of_a_scope_only_where_one_is_offered() {
         let root = Arena::new(
             1,
-            1,
             Count::Pool {
                 queued: AtomicIsize::new(0),
                 seats: AtomicIsize::new(0),
@@ -1109,7 +1104,7 @@ mod tests {
                 seats: AtomicIsize::new(0),
                 state: AtomicU64::new(state),
             };
-            Arena::new(1, 1, count, &root, free, std::ptr::null(), 2, std::ptr::null())
+            Arena::new(1, count, &root, free, std::ptr::null(), 2, std::ptr::null())
         };
         assert!(!scope(1, 0, 0).take_seat(), "no work pending");
         assert!(!scope(0, 0, 1).take_seat(), "no seat free");
