@@ -518,7 +518,6 @@ impl Shared {
                 Kind::Section => {
                     let s = at as *const Section<'static>;
                     if unsafe { &*s }.take_seat() {
-                        a.add(-1, Part::Seats);
                         seated = Some(Work::Help(s));
                         break;
                     }
@@ -534,6 +533,9 @@ impl Shared {
             at = l.older.load(SeqCst);
         }
         slot.readers.fetch_sub(1, SeqCst);
+        if let Some(Work::Help(_)) = seated {
+            a.add(-1, Part::Seats);
+        }
         seated
     }
 
@@ -558,10 +560,14 @@ impl Shared {
         let seats_open = || a.seats_open() && (!waiting || a.free_seats() == 0 || self.uncovered());
         // https://github.com/milanofthe/rspool/issues/40 (1.4)
         pop(own)
-            .or_else(|| (1..n).find_map(|d| pop((own + d) % n)))
+            .or_else(|| (own + 1..n).chain(0..own).find_map(pop))
             .or_else(|| {
                 seats_open()
-                    .then(|| (0..n).find_map(|d| self.seat(a, &a.slots[(own + d) % n])))
+                    .then(|| {
+                        (own..n)
+                            .chain(0..own)
+                            .find_map(|q| self.seat(a, &a.slots[q]))
+                    })
                     .flatten()
             })
     }

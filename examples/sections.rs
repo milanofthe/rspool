@@ -9,7 +9,7 @@
 //! Keys (defaults in brackets):
 //! - `threads`: the pool's threads [8]
 //! - `cases`: the cases to run, comma separated
-//!   [section,scope,join,steal,tail,forest,serial]; `costs`, `choice` and
+//!   [section,scope,join,steal,tail,forest,short]; `costs`, `choice` and
 //!   `stream` run only when named
 //! - `widths`: the widths of `section`, `choice` and `stream`: `pow2` for
 //!   2, 4, 8, ... and the pool's threads, `all` for every width, `none`
@@ -33,7 +33,7 @@
 //! - `depth`: the depth of the recursion of joins, `2^depth - 1` joins [18]
 //! - `steal_ms`: how long the case `steal` runs [2000]
 //! - `trees`: the trees of the case `forest` [20]
-//! - `calls`: the calls per timing of the case `serial` [1000000]
+//! - `calls`: the calls per timing of the case `short` [1000000]
 //!
 //! Cases, in this order:
 //! - `costs`: what a section costs on `k` threads for every `k` as the lent
@@ -82,8 +82,12 @@
 //!   run tasks. The wall time per tree (median and 10/90 percentiles over the
 //!   trees) against the work over the threads, and the time of a section on
 //!   the thread that opened it.
-//! - `serial`: ns per call of a kernel of 16 items through `chunks_mut` with a
-//!   `Serial` pool lent, the path every section of a one-thread run takes.
+//! - `short`: ns per call (best of 7) of the calls that stay on the calling
+//!   thread because their work, the least positive one, is not worth a
+//!   second thread: `chunks_mut` of 16 items, `Work::run` and `map` of 4
+//!   pieces, `run_width` of 4 pieces at width 1, `join`, `scope` with two
+//!   tasks, `enter`, and reading `threads` and `dispatch`. On the lent pool,
+//!   then with `Serial` lent, the pool of a one-thread run.
 
 mod common;
 
@@ -111,7 +115,7 @@ fn us_per_call(rounds: usize, pause: Duration, f: &mut dyn FnMut()) -> Vec<f64> 
         .collect()
 }
 
-fn least_ns_per_item(items: usize, f: &dyn Fn()) -> f64 {
+fn least_ns_per_item(items: usize, f: &mut dyn FnMut()) -> f64 {
     (0..7)
         .map(|_| {
             let t = Instant::now();
@@ -176,7 +180,7 @@ fn sections(threads: usize, widths: &[usize], pauses: &[u64], piece_us: &[u64], 
                 let mut t = us_per_call(rounds, us(pause), &mut || rspool::run_width(k, k, &f));
                 let [m, lo, hi] = quantiles(&mut t);
                 eprintln!(
-                    "section threads {threads} pause {pause} us piece {p} us (alone {alone:.2}) k {k}: +{:.2} us [{:.2}..{:.2}], own {:.2}",
+                    "section threads {threads} pause {pause} us piece {p} us (alone {alone:.2}) k {k}: +{:.3} us [{:.3}..{:.3}], own {:.2}",
                     m - alone,
                     lo - alone,
                     hi - alone,
@@ -279,8 +283,8 @@ type Body<'a> = dyn Fn(&dyn rspool::Spawn<'_>) + Sync + 'a;
 
 fn scopes(label: &str, n: usize, scope: &dyn Fn(&Body<'_>)) {
     let _s = rsprobe::scope!("scope");
-    let fanned = least_ns_per_item(n, &|| scope(&|sc| fan(sc, n)));
-    let chained = least_ns_per_item(n, &|| scope(&|sc| chain(sc, n)));
+    let fanned = least_ns_per_item(n, &mut || scope(&|sc| fan(sc, n)));
+    let chained = least_ns_per_item(n, &mut || scope(&|sc| chain(sc, n)));
     eprintln!("scope {label}: fan {fanned:.0} ns, chain {chained:.0} ns per empty task (best of 7, {n} tasks)");
 }
 
@@ -292,10 +296,10 @@ fn join_costs(threads: usize, depth: u32) {
     let _s = rsprobe::scope!("join");
     let n = (1usize << depth) - 1;
     let below = rspool::dispatch().break_even() / 2.0;
-    let base = least_ns_per_item(n, &|| {
+    let base = least_ns_per_item(n, &mut || {
         std::hint::black_box(plain(depth));
     });
-    let alone = least_ns_per_item(n, &|| {
+    let alone = least_ns_per_item(n, &mut || {
         std::hint::black_box(joins(depth, below));
     });
     let per_piece = Mutex::new(Vec::new());
@@ -308,7 +312,7 @@ fn join_costs(threads: usize, depth: u32) {
         });
     }
     let [m, lo, hi] = quantiles(&mut per_piece.into_inner().unwrap());
-    let wide = least_ns_per_item(n, &|| {
+    let wide = least_ns_per_item(n, &mut || {
         std::hint::black_box(joins(depth, f64::INFINITY));
     });
     eprintln!(
@@ -445,28 +449,59 @@ fn forest(threads: usize, rounds: usize) {
 }
 
 #[inline(never)]
-fn small_kernel(x: &mut [f64], y: &[f64]) {
-    rspool::chunks_mut(x, 1, rspool::Work::ns(f64::INFINITY), |i, part| {
+fn small_kernel(x: &mut [f64], y: &[f64], work: rspool::Work<'_>) {
+    rspool::chunks_mut(x, 1, work, |i, part| {
         for (o, &v) in part.iter_mut().zip(&y[i..]) {
             *o = o.mul_add(0.5, v);
         }
     });
 }
 
-fn serial(calls: usize) {
-    let _s = rsprobe::scope!("serial");
-    let (x, y) = (vec![1.0; 16], vec![0.25; 16]);
-    let ns = least_ns_per_item(calls, &|| {
-        let mut x = x.clone();
-        for _ in 0..calls {
-            small_kernel(std::hint::black_box(&mut x), &y);
-        }
-        std::hint::black_box(&x);
+fn short(label: &str, calls: usize) {
+    let _s = rsprobe::scope!("short");
+    let least = rspool::Work::ns(f64::MIN_POSITIVE);
+    let (mut x, y) = (vec![1.0; 16], vec![0.25; 16]);
+    let piece = |i: usize| {
+        std::hint::black_box(i);
+    };
+    let row = |name: &str, f: &mut dyn FnMut()| {
+        let ns = least_ns_per_item(calls, &mut || {
+            for _ in 0..calls {
+                f();
+            }
+        });
+        eprintln!("short {label} {name}: {ns:.1} ns per call (best of 7, {calls} calls)");
+    };
+    row("chunks_mut 16", &mut || {
+        small_kernel(std::hint::black_box(&mut x), &y, least)
     });
-    eprintln!(
-        "serial: {ns:.1} ns per call of a kernel of {} items through `chunks_mut` on `Serial` (best of 7, {calls} calls)",
-        y.len()
-    );
+    row("Work::run 4", &mut || least.run(4, &piece));
+    row("run_width 4 at 1", &mut || rspool::run_width(4, 1, &piece));
+    row("map 4", &mut || {
+        std::hint::black_box(rspool::map(4, least, |i| i));
+    });
+    row("join", &mut || {
+        std::hint::black_box(rspool::join(
+            least,
+            || std::hint::black_box(1),
+            || std::hint::black_box(2),
+        ));
+    });
+    row("scope 2 tasks", &mut || {
+        rspool::scope(least, |s| {
+            s.spawn(Box::new(|_: &dyn rspool::Spawn<'_>| ()));
+            s.spawn(Box::new(|_: &dyn rspool::Spawn<'_>| ()));
+        })
+    });
+    row("enter", &mut || {
+        std::hint::black_box(rspool::enter(least, || std::hint::black_box(1)));
+    });
+    row("threads", &mut || {
+        std::hint::black_box(rspool::threads());
+    });
+    row("dispatch", &mut || {
+        std::hint::black_box(rspool::dispatch());
+    });
 }
 
 fn main() {
@@ -492,7 +527,7 @@ fn main() {
             .collect()
     };
     let whole = |v: Vec<f64>| -> Vec<u64> { v.into_iter().map(|x| x as u64).collect() };
-    let cases = get("cases", "section,scope,join,steal,tail,forest,serial");
+    let cases = get("cases", "section,scope,join,steal,tail,forest,short");
     let runs = |c: &str| cases.split(',').any(|x| x == c);
     let widths: Vec<usize> = match get("widths", "pow2").as_str() {
         "all" => (2..=threads).collect(),
@@ -574,6 +609,9 @@ fn main() {
             if runs("forest") {
                 forest(threads, trees);
             }
+            if runs("short") {
+                short(&format!("threads {threads}"), calls);
+            }
         });
         if runs("scope") {
             let one: Arc<dyn rspool::Pool> =
@@ -582,8 +620,8 @@ fn main() {
                 scopes("threads 1 serial", tasks, &wide_scope);
             });
         }
-        if runs("serial") {
-            rspool::install(Arc::new(rspool::Serial), || serial(calls));
+        if runs("short") {
+            rspool::install(Arc::new(rspool::Serial), || short("Serial", calls));
         }
     }
     if let Ok(path) = std::env::var("RSPROBE_RECORD") {
