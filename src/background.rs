@@ -268,7 +268,8 @@ mod tests {
                 });
             }
         });
-        drain();
+        // Dropping the last handle drains the queued jobs under the same limit.
+        drop(pool);
         let ids: Vec<_> = ids.try_iter().collect();
         assert_eq!(ids.len(), jobs);
         assert!(
@@ -276,7 +277,6 @@ mod tests {
             "a job ran on the caller"
         );
         assert!(MOST.load(SeqCst) <= THREADS / BACKGROUND_SHARE);
-        drop(pool);
     }
 
     #[test]

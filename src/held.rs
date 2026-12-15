@@ -24,7 +24,9 @@ fn build(threads: usize) -> std::io::Result<Arc<dyn Pool>> {
 /// until it ends.
 pub fn hold(threads: usize) -> std::io::Result<()> {
     let pool = build(threads)?;
-    *lock_ignoring_poison(&HELD) = Some(pool);
+    // A worker finishing a job on the old pool may call held().
+    let old = lock_ignoring_poison(&HELD).replace(pool);
+    drop(old);
     Ok(())
 }
 

@@ -65,14 +65,16 @@ pub type Job = Box<dyn FnOnce() + Send>;
 
 pub(crate) fn queued<'s, R>(body: impl FnOnce(&dyn Spawn<'s>) -> R) -> R {
     let queue = Queue(std::sync::Mutex::new(std::collections::VecDeque::new()));
-    let r = body(&queue);
-    loop {
-        let task = crate::lock_ignoring_poison(&queue.0).pop_front();
-        match task {
-            Some((origin, task)) => origin.run(|| task(&queue)),
-            None => return r,
+    crate::piece(None, 1, || {
+        let r = body(&queue);
+        while let Some((origin, task)) = {
+            let mut q = crate::lock_ignoring_poison(&queue.0);
+            q.pop_front()
+        } {
+            origin.run(|| task(&queue));
         }
-    }
+        r
+    })
 }
 
 pub(crate) struct Unfinished;

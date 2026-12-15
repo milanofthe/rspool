@@ -45,7 +45,7 @@ pub fn enter<R: Send>(work: Work<'_>, f: impl FnOnce() -> R + Send) -> R {
     with_lent(|lent| match lent {
         Some(l) if work.width(usize::MAX) >= 2 => {
             let (origin, share) = (Origin::here(), own_share());
-            l.enter(|| install_shared(l, share, || origin.run(f)))
+            l.enter(|| install_shared(Some(l), share, || origin.run(f)))
         }
         _ => f(),
     })

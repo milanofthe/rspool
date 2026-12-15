@@ -676,12 +676,12 @@ impl Shared {
         self.wake_uncovered();
     }
 
-    fn take_job(&self, at_once: usize) -> Option<crate::Job> {
+    fn take_job(&self) -> Option<crate::Job> {
         if self.jobs_queued.load(SeqCst) == 0 {
             return None;
         }
         let mut jobs = lock_ignoring_poison(&self.jobs);
-        if jobs.is_empty() || self.jobs_running.load(SeqCst) >= at_once {
+        if jobs.is_empty() || self.jobs_running.load(SeqCst) >= self.jobs_at_once {
             return None;
         }
         self.jobs_running.fetch_add(1, SeqCst);
@@ -734,7 +734,7 @@ impl Shared {
         self.idle.spinning.fetch_add(1, SeqCst);
         loop {
             if self.shutdown.load(SeqCst) {
-                while let Some(job) = self.take_job(usize::MAX) {
+                while let Some(job) = self.take_job() {
                     self.run_job(job);
                 }
                 return;
@@ -747,7 +747,7 @@ impl Shared {
                 since = rsprobe::Instant::now();
                 continue;
             }
-            if let Some(job) = self.take_job(self.jobs_at_once) {
+            if let Some(job) = self.take_job() {
                 self.stop_looking();
                 self.run_job(job);
                 self.idle.spinning.fetch_add(1, SeqCst);
@@ -932,7 +932,7 @@ impl Pool for Workers {
     }
 
     fn run_width(&self, n: usize, width: usize, f: &(dyn Fn(usize) + Sync)) {
-        let width = width.min(self.threads);
+        let width = width.min(crate::share(self.threads));
         if width < 2 || n < 2 {
             (0..n).for_each(f);
             return;
@@ -973,7 +973,7 @@ impl Pool for Workers {
     }
 
     fn join(&self, a: &mut (dyn FnMut() + Send), b: &mut (dyn FnMut() + Send)) {
-        if self.threads < 2 {
+        if crate::share(self.threads) < 2 {
             a();
             b();
             return;

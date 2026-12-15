@@ -111,15 +111,20 @@ impl Dispatch {
     /// count it takes the shortest on, if that saves at least [`GAIN`] of
     /// the serial time; one (serially) otherwise.
     pub fn width(&self, work: f64, pieces: usize) -> usize {
-        if !(work > 0.0) || pieces < 2 || work < self.break_even {
+        self.width_up_to(work, pieces, self.threads())
+    }
+
+    pub(crate) fn width_up_to(&self, work: f64, pieces: usize, cap: usize) -> usize {
+        let limit = pieces.min(self.threads()).min(cap);
+        if !(work > 0.0) || limit < 2 || work < self.break_even {
             return 1;
         }
         if work.is_infinite() {
-            return pieces.min(self.threads());
+            return limit;
         }
         let p = pieces as f64;
         let mut best = (1, work);
-        for k in 2..=pieces.min(self.threads()) {
+        for k in 2..=limit {
             let t = work * pieces.div_ceil(k) as f64 / p + self.cost[k];
             if t < best.1 {
                 best = (k, t);

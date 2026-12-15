@@ -206,10 +206,10 @@ pub fn install<R>(pool: Arc<dyn Pool>, f: impl FnOnce() -> R) -> R {
 
 /// [`install`] with the section cost given.
 pub fn install_lent<R>(lent: Lent, f: impl FnOnce() -> R) -> R {
-    install_shared(&lent, own_share(), f)
+    install_shared(Some(&lent), own_share(), f)
 }
 
-pub(crate) fn install_shared<R>(lent: &Lent, share: usize, f: impl FnOnce() -> R) -> R {
+pub(crate) fn install_shared<R>(lent: Option<&Lent>, share: usize, f: impl FnOnce() -> R) -> R {
     struct Restore(*const Lent, usize);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -218,7 +218,7 @@ pub(crate) fn install_shared<R>(lent: &Lent, share: usize, f: impl FnOnce() -> R
         }
     }
     let _restore = Restore(
-        CURRENT.with(|c| c.replace(lent)),
+        CURRENT.with(|c| c.replace(lent.map_or(std::ptr::null(), std::ptr::from_ref))),
         SHARE.with(|s| s.replace(share)),
     );
     f()
@@ -256,10 +256,7 @@ pub(crate) fn own_share() -> usize {
 }
 
 pub(crate) fn piece<R>(lent: Option<&Lent>, inner: usize, f: impl FnOnce() -> R) -> R {
-    with_lent(|here| match here.or(lent) {
-        Some(l) => install_shared(l, inner, f),
-        None => f(),
-    })
+    with_lent(|here| install_shared(here.or(lent), inner, f))
 }
 
 pub(crate) fn with_dispatch<R>(f: impl FnOnce(&Dispatch) -> R) -> R {
@@ -273,7 +270,7 @@ pub(crate) fn width(work: f64, pieces: usize) -> usize {
     with_lent(|l| {
         l.map_or(1, |l| {
             let cap = share(l.pool.threads());
-            l.dispatch.width(work, pieces).min(cap).max(1)
+            l.dispatch.width_up_to(work, pieces, cap)
         })
     })
 }
