@@ -268,7 +268,6 @@ mod tests {
                 });
             }
         });
-        // Dropping the last handle drains the queued jobs under the same limit.
         drop(pool);
         let ids: Vec<_> = ids.try_iter().collect();
         assert_eq!(ids.len(), jobs);
