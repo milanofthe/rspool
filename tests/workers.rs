@@ -82,7 +82,7 @@ fn sections_nest_on_the_workers() {
                     },
                 );
             });
-            w.scope(&mut |s: &dyn Spawn<'_>| {
+            w.scope(4, &mut |s: &dyn Spawn<'_>| {
                 for _ in 0..3 {
                     let tasks = &tasks;
                     s.spawn(Box::new(move |s: &dyn Spawn<'_>| {
@@ -131,7 +131,7 @@ fn a_panic_in_a_task_or_a_side_reaches_its_section() {
     }));
     assert!(side.is_err());
     let task = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        w.scope(&mut |s: &dyn Spawn<'_>| {
+        w.scope(3, &mut |s: &dyn Spawn<'_>| {
             s.spawn(Box::new(|_: &dyn Spawn<'_>| panic!("task")));
         });
     }));
@@ -218,7 +218,7 @@ fn a_queued_task_goes_ahead_of_a_seat() {
     let caller = std::thread::current().id();
     let flags: [AtomicBool; 4] = std::array::from_fn(|_| AtomicBool::new(false));
     let [worker_holds_a_task, task_and_seat_are_open, task_ran, seat_came_first] = &flags;
-    w.scope(&mut |s: &dyn Spawn<'_>| {
+    w.scope(2, &mut |s: &dyn Spawn<'_>| {
         s.spawn(Box::new(move |_: &dyn Spawn<'_>| {
             worker_holds_a_task.store(true, SeqCst);
             until(task_and_seat_are_open);

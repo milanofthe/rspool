@@ -62,7 +62,7 @@ fn work(p: &dyn Pool) {
         },
         &mut || side(2, || started.store(true, Ordering::SeqCst)),
     );
-    p.scope(&mut |s: &dyn Spawn<'_>| {
+    p.scope(p.threads(), &mut |s: &dyn Spawn<'_>| {
         for t in 0..8 {
             s.spawn(Box::new(move |s: &dyn Spawn<'_>| {
                 task(t, || s.spawn(Box::new(|_: &dyn Spawn<'_>| task(1, || ()))));

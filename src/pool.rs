@@ -39,10 +39,13 @@ pub trait Pool: Send + Sync {
         b();
     }
     /// Run `body` once with a [`Spawn`] its tasks start tasks through,
-    /// returning once `body` and every task ran. A panic of `body` or of a
-    /// task reaches the caller (tasks not started yet need not run then).
-    /// The default runs the tasks one after the other after `body`.
-    fn scope<'s>(&self, body: &mut (dyn FnMut(&dyn Spawn<'s>) + Send)) {
+    /// returning once `body` and every task ran, on at most `width` threads
+    /// at once, the calling one among them: `body`, the tasks and the work
+    /// they open on this pool together. A panic of `body` or of a task
+    /// reaches the caller (tasks not started yet need not run then). The
+    /// default runs the tasks one after the other after `body`.
+    fn scope<'s>(&self, width: usize, body: &mut (dyn FnMut(&dyn Spawn<'s>) + Send)) {
+        let _ = width;
         queued(|s| body(s))
     }
     /// Run `job` on a thread of the pool while that thread has no piece of

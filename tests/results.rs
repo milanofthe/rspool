@@ -18,7 +18,7 @@ impl Pool for Idle {
     }
     fn enter(&self, _: &mut (dyn FnMut() + Send)) {}
     fn join(&self, _: &mut (dyn FnMut() + Send), _: &mut (dyn FnMut() + Send)) {}
-    fn scope<'s>(&self, _: &mut (dyn FnMut(&dyn Spawn<'s>) + Send)) {}
+    fn scope<'s>(&self, _: usize, _: &mut (dyn FnMut(&dyn Spawn<'s>) + Send)) {}
 }
 
 fn spawn_tree<'s>(s: &dyn Spawn<'s>, ran: &'s AtomicUsize) {
@@ -37,7 +37,7 @@ fn returns_every_result(lent: &Lent) {
     let (a, b) = lent.join(|| vec![1, 2], || String::from("b"));
     assert_eq!((a, b.as_str()), (vec![1, 2], "b"));
     let ran = AtomicUsize::new(0);
-    let r = lent.scope(|s| {
+    let r = lent.scope(lent.pool.threads(), |s| {
         spawn_tree(s, &ran);
         "body"
     });
@@ -70,7 +70,7 @@ fn a_closure_the_pool_does_not_run_runs_on_the_caller() {
     );
     assert_eq!((a, b), (here, here));
     assert_eq!(lent.enter(|| std::thread::current().id()), here);
-    assert_eq!(lent.scope(|_| std::thread::current().id()), here);
+    assert_eq!(lent.scope(2, |_| std::thread::current().id()), here);
 }
 
 fn message(p: Box<dyn std::any::Any + Send>) -> String {
@@ -106,7 +106,7 @@ fn a_panic_of_a_closure_reaches_the_caller() {
         assert_eq!(side, "a");
         assert_eq!(other_side.into_inner(), 1, "the other side ran");
         assert_eq!(caught(|| lent.join(|| 1, || panic!("b"))), "b");
-        assert_eq!(caught(|| lent.scope(|_| panic!("body"))), "body");
+        assert_eq!(caught(|| lent.scope(2, |_| panic!("body"))), "body");
         assert_eq!(lent.join(|| 1, || 2), (1, 2), "the pool runs after a panic");
     }
 }
