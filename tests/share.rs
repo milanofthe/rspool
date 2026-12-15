@@ -31,6 +31,44 @@ fn on_free_workers(f: impl FnOnce()) {
 }
 
 #[test]
+fn serial_scopes_bound_the_body_and_every_task() {
+    on_free_workers(|| {
+        let check = |sp: &dyn Spawn<'_>| {
+            assert_eq!(widest(), 1);
+            sp.spawn(Box::new(|_: &dyn Spawn<'_>| {
+                assert_eq!(widest(), 1);
+                let caller = std::thread::current().id();
+                let pool = rspool::current().unwrap().pool;
+                pool.run(THREADS, &|_| {
+                    assert_eq!(std::thread::current().id(), caller)
+                });
+                pool.join(&mut || {}, &mut || {
+                    assert_eq!(std::thread::current().id(), caller)
+                });
+            }));
+        };
+        rspool::scope(Work::ns(0.0), check);
+        rspool::current().unwrap().scope(1, check);
+        assert_eq!(widest(), THREADS);
+    });
+}
+
+#[test]
+fn the_cost_minimum_is_taken_over_the_available_threads() {
+    let dispatch = Dispatch::new(vec![0.0, 0.0, 54.0, 54.0, 54.0]);
+    let pool = Arc::new(Workers::new(THREADS).unwrap());
+    rspool::install_lent(Lent { pool, dispatch }, || {
+        let work = Work::ns(100.0);
+        assert_eq!(work.width(4), 4);
+        rspool::run_width(2, 2, &|_| {
+            assert_eq!(rspool::threads(), 2);
+            assert_eq!(work.width(4), 1);
+            assert_eq!(Work::ns(f64::INFINITY).width(4), 2);
+        });
+    });
+}
+
+#[test]
 fn a_task_run_by_another_thread_keeps_the_share_of_its_issuer() {
     on_free_workers(|| {
         let (ran, off_share) = (&AtomicUsize::new(0), &AtomicUsize::new(0));
