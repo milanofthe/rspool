@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="460" viewBox="0 0 800 460" role="img" aria-labelledby="title desc">
+  <title id="title">Nested sections in a four-thread pool</title>
+  <desc id="desc">The outer section runs two pieces. Each has a share of two threads and can split again into two pieces with one thread each.</desc>
+  <rect width="800" height="460" fill="#0f0f0f"/>
+  <g fill="none" stroke-width="3">
+    <path stroke="#92a2b9" d="M400 102V140M216 178V152Q216 140 228 140H572Q584 140 584 152V178"/>
+    <path stroke="#69adff" d="M216 248V294M124 340V306Q124 294 136 294H296Q308 294 308 306V340"/>
+    <path stroke="#68dbaf" d="M584 248V294M492 340V306Q492 294 504 294H664Q676 294 676 306V340"/>
+  </g>
+  <g stroke-width="2">
+    <rect x="40" y="34" width="720" height="68" rx="8" fill="#20252c" stroke="#92a2b9"/>
+    <g fill="#132841" stroke="#69adff">
+      <rect x="40" y="178" width="352" height="70" rx="8"/>
+      <rect x="40" y="340" width="168" height="72" rx="8"/>
+      <rect x="224" y="340" width="168" height="72" rx="8"/>
+    </g>
+    <g fill="#102e28" stroke="#68dbaf">
+      <rect x="408" y="178" width="352" height="70" rx="8"/>
+      <rect x="408" y="340" width="168" height="72" rx="8"/>
+      <rect x="592" y="340" width="168" height="72" rx="8"/>
+    </g>
+  </g>
+  <g font-family="monospace" font-size="26" text-anchor="middle" fill="#f0efe9">
+    <text x="400" y="77">Shared pool / 4 threads</text>
+    <text x="216" y="222" fill="#95c7ff">A / 2 threads</text>
+    <text x="584" y="222" fill="#8deacb">B / 2 threads</text>
+    <text x="124" y="385">1 thread</text>
+    <text x="308" y="385">1 thread</text>
+    <text x="492" y="385">1 thread</text>
+    <text x="676" y="385">1 thread</text>
+  </g>
+</svg>
