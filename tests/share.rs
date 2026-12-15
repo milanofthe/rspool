@@ -255,6 +255,73 @@ fn caller_through_another_pool(t: &ThreadsInside) {
     })
 }
 
+fn opened_in_another_pool(t: &ThreadsInside, open: fn(&(dyn Fn() + Sync))) {
+    let tasks = if cfg!(miri) { 2 } else { 16 };
+    let here = &rspool::current().expect("lent in a piece");
+    let other: Arc<dyn Pool> = Arc::new(Workers::new(CALLER_SHARE).expect("the other pool"));
+    let other = &other;
+    let theirs = &Mutex::new(HashSet::new());
+    let inside_if_mine = move |f: &dyn Fn()| {
+        let mine = !theirs
+            .lock()
+            .unwrap()
+            .contains(&std::thread::current().id());
+        match mine {
+            true => t.inside(f),
+            false => f(),
+        }
+    };
+    t.inside(|| {
+        rspool::scope(Work::ns(f64::INFINITY), |sp| {
+            for _ in 0..tasks {
+                sp.spawn(Box::new(move |_: &dyn Spawn<'_>| {
+                    inside_if_mine(&|| {
+                        let issuer = std::thread::current().id();
+                        rspool::install(other.clone(), || {
+                            open(&|| {
+                                if std::thread::current().id() != issuer {
+                                    theirs.lock().unwrap().insert(std::thread::current().id());
+                                }
+                                rspool::install_lent(here.clone(), || {
+                                    rspool::run_width(4, 4, &|_| inside_if_mine(&|| spin(1000)))
+                                })
+                            })
+                        })
+                    })
+                }));
+            }
+        })
+    })
+}
+
+fn tasks_of_another_pool(work: &(dyn Fn() + Sync)) {
+    rspool::scope(Work::ns(f64::INFINITY), |sp| {
+        for _ in 0..CALLER_SHARE {
+            sp.spawn(Box::new(move |_: &dyn Spawn<'_>| work()));
+        }
+    })
+}
+
+fn pieces_of_another_pool(work: &(dyn Fn() + Sync)) {
+    let arrived = &AtomicUsize::new(0);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    rspool::run_width(2, 2, &|_| {
+        arrived.fetch_add(1, SeqCst);
+        while !cfg!(miri) && arrived.load(SeqCst) < 2 && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        work()
+    })
+}
+
+fn caller_via_other_tasks(t: &ThreadsInside) {
+    opened_in_another_pool(t, tasks_of_another_pool)
+}
+
+fn caller_via_other_pieces(t: &ThreadsInside) {
+    opened_in_another_pool(t, pieces_of_another_pool)
+}
+
 fn callers(active: usize) -> Vec<ThreadsInside> {
     callers_opening(active, caller)
 }
@@ -330,6 +397,16 @@ fn a_scope_of_the_pool_width_runs_on_the_share() {
 #[test]
 fn work_opened_through_another_pool_stays_in_the_scope() {
     bounded_alone(caller_through_another_pool);
+}
+
+#[test]
+fn work_opened_in_a_task_on_a_thread_of_another_pool_stays_in_the_scope() {
+    bounded_alone(caller_via_other_tasks);
+}
+
+#[test]
+fn work_opened_in_a_piece_on_a_thread_of_another_pool_stays_in_the_scope() {
+    bounded_alone(caller_via_other_pieces);
 }
 
 fn at_once_with_owner_waiting(open: fn(&ThreadsInside)) -> usize {

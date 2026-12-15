@@ -28,7 +28,10 @@ use crate::{lock_ignoring_poison, Dispatch, Lent, Line, Origin, Piece, Pool, Spa
 /// outside the pool share one. A scope's arena is published in the arena
 /// it is opened in, as a section is, so the sections, sides, tasks and
 /// scopes that its tasks open run on its seats, and the seats bound all of
-/// them together.
+/// them together. A thread that runs a piece, a side or the work of a
+/// scope's arena for the thread that opened it runs in the arenas that
+/// thread runs in, on every pool, so that what it opens on another pool
+/// goes to the opener's arena there.
 ///
 /// A thread looking for work in an arena takes the newest of its own queue,
 /// else the oldest of another queue, waiting for that queue's lock where
@@ -122,21 +125,28 @@ struct In {
 }
 
 impl In {
-    fn within<R>(sh: &Shared, a: &Arena, f: impl FnOnce() -> R) -> R {
+    fn here() -> *const In {
+        IN.with(Cell::get)
+    }
+
+    fn run<R>(frames: *const In, f: impl FnOnce() -> R) -> R {
         struct Leave(*const In);
         impl Drop for Leave {
             fn drop(&mut self) {
                 IN.with(|i| i.set(self.0));
             }
         }
+        let _leave = Leave(IN.with(|i| i.replace(frames)));
+        f()
+    }
+
+    fn within<R>(sh: &Shared, a: &Arena, f: impl FnOnce() -> R) -> R {
         let frame = In {
             sh,
             a,
-            outer: IN.with(Cell::get),
+            outer: a.issuer,
         };
-        let _leave = Leave(frame.outer);
-        IN.with(|i| i.set(&frame));
-        f()
+        In::run(&frame, f)
     }
 }
 
@@ -222,13 +232,15 @@ struct Arena {
     panic: Panic,
     lent: *const Lent,
     share: usize,
+    issuer: *const In,
 }
 
 // SAFETY: `parent` is the arena a scope's arena is published in, which
 // outlives it (the scope runs inside work of the parent, which waits for
-// it), and `lent` is the `Lent` lent where the scope was opened, which the
-// call that lends it holds until after the scope returned. Both are only
-// read. The tasks in the queues are `Send`.
+// it), `lent` is the `Lent` lent where the scope was opened, which the
+// call that lends it holds until after the scope returned, and `issuer`
+// the frames of the thread that opened it, inside which the scope returns.
+// All are only read. The tasks in the queues are `Send`.
 unsafe impl Send for Arena {}
 // SAFETY: as above.
 unsafe impl Sync for Arena {}
@@ -265,6 +277,7 @@ impl Arena {
         seats: u64,
         lent: *const Lent,
         share: usize,
+        issuer: *const In,
     ) -> Arena {
         Arena {
             link: Link::new(Kind::Arena),
@@ -277,6 +290,7 @@ impl Arena {
             panic: Mutex::new(None),
             lent,
             share,
+            issuer,
         }
     }
 
@@ -394,8 +408,8 @@ impl Shared {
     }
 
     fn here(&self) -> &Arena {
-        let mut at = IN.with(Cell::get);
-        // SAFETY: `IN` and the `outer` links name frames of `In::within` on this thread's stack, each set back before its frame ends, and an arena of a frame lives for the call that owns or serves it, inside which the work of this thread that reads it runs.
+        let mut at = In::here();
+        // SAFETY: `IN` and the `outer` links name frames of `In::within` on the stack of this thread or of the thread that issued the work this thread runs (a section's caller, a join's, a scope's opener), set back before the work ends, inside which the issuer waits for it; an arena of a frame lives for the call that owns or serves it, inside which the work that reads it runs.
         while let Some(frame) = unsafe { at.as_ref() } {
             if std::ptr::eq(frame.sh, self) {
                 // SAFETY: as above.
@@ -772,6 +786,7 @@ struct Section<'a> {
     link: Link,
     f: &'a Piece<'a>,
     n: usize,
+    issuer: *const In,
     next: Line<AtomicUsize>,
     seats: Line<AtomicUsize>,
     left: AtomicUsize,
@@ -807,7 +822,7 @@ impl Section<'_> {
     unsafe fn help(section: *const Section<'static>) {
         // SAFETY: a section whose seat this helper holds, so it lives until this helper's increment of `left`, the last touch (see `Shared::seat`).
         let section = unsafe { &*section };
-        section.origin.run(|| section.take());
+        In::run(section.issuer, || section.origin.run(|| section.take()));
         section.left.fetch_add(1, SeqCst);
     }
 }
@@ -817,6 +832,7 @@ struct SideJob<'a> {
     done: AtomicBool,
     panic: Panic,
     origin: Origin,
+    issuer: *const In,
 }
 
 impl SideJob<'_> {
@@ -829,7 +845,7 @@ impl SideJob<'_> {
     unsafe fn run(data: *const ()) {
         // SAFETY: `data` is a `SideJob` that its `join` waits for, so it lives until `done` is set, the last touch.
         let job = unsafe { &*(data as *const SideJob<'_>) };
-        job.origin.run(|| job.call_once());
+        In::run(job.issuer, || job.origin.run(|| job.call_once()));
         job.done.store(true, SeqCst);
     }
 }
@@ -863,6 +879,7 @@ impl Workers {
             threads as u64 - 1,
             std::ptr::null(),
             crate::WHOLE_POOL,
+            std::ptr::null(),
         );
         let shared = Arc::new(Shared {
             root,
@@ -924,6 +941,7 @@ impl Pool for Workers {
             link: Link::new(Kind::Section),
             f,
             n,
+            issuer: In::here(),
             next: Line(AtomicUsize::new(0)),
             seats: Line(AtomicUsize::new(helpers)),
             left: AtomicUsize::new(0),
@@ -964,6 +982,7 @@ impl Pool for Workers {
             done: AtomicBool::new(false),
             panic: Mutex::new(None),
             origin: Origin::here(),
+            issuer: In::here(),
         };
         let job = Job {
             data: &side as *const SideJob<'_> as *const (),
@@ -1000,6 +1019,7 @@ impl Pool for Workers {
             seats,
             crate::lent_here(),
             width,
+            In::here(),
         );
         let slot = sh.publish(parent, Link::of(&arena), 0);
         arena.open.store(1, SeqCst);
@@ -1081,6 +1101,7 @@ mod tests {
             0,
             std::ptr::null(),
             crate::WHOLE_POOL,
+            std::ptr::null(),
         );
         let scope = |free: u64, looking: u64, pending: u64| {
             let state = free * FREE + looking * LOOK + BIAS + pending;
@@ -1088,7 +1109,7 @@ mod tests {
                 seats: AtomicIsize::new(0),
                 state: AtomicU64::new(state),
             };
-            Arena::new(1, 1, count, &root, free, std::ptr::null(), 2)
+            Arena::new(1, 1, count, &root, free, std::ptr::null(), 2, std::ptr::null())
         };
         assert!(!scope(1, 0, 0).take_seat(), "no work pending");
         assert!(!scope(0, 0, 1).take_seat(), "no seat free");
