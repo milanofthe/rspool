@@ -157,6 +157,10 @@ const LOOK: u64 = 1 << PENDING_BITS;
 const FREE: u64 = 1 << (PENDING_BITS + LOOKING_BITS);
 const BIAS: u64 = 1 << (PENDING_BITS - 1);
 const MOST_THREADS: usize = (1 << LOOKING_BITS) - 1;
+const _: () = assert!(
+    MOST_THREADS as u64 * LOOK < FREE,
+    "the looking threads and the free seats of the largest pool fit their counts"
+);
 
 fn free(state: u64) -> u64 {
     state / FREE
@@ -831,7 +835,7 @@ impl SideJob<'_> {
 }
 
 impl Workers {
-    /// A pool of `threads` threads (the caller one of them, at most 65536),
+    /// A pool of `threads` threads (the caller one of them, at most 65535),
     /// waiting [`SPIN`] for work before they sleep.
     ///
     /// # Errors
@@ -1063,6 +1067,40 @@ mod tests {
     }
 
     const PANIC: &str = "a piece of the test";
+
+    #[test]
+    fn a_thread_takes_a_seat_of_a_scope_only_where_one_is_offered() {
+        let root = Arena::new(
+            1,
+            1,
+            Count::Pool {
+                queued: AtomicIsize::new(0),
+                seats: AtomicIsize::new(0),
+            },
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            crate::WHOLE_POOL,
+        );
+        let scope = |free: u64, looking: u64, pending: u64| {
+            let state = free * FREE + looking * LOOK + BIAS + pending;
+            let count = Count::Scope {
+                seats: AtomicIsize::new(0),
+                state: AtomicU64::new(state),
+            };
+            Arena::new(1, 1, count, &root, free, std::ptr::null(), 2)
+        };
+        assert!(!scope(1, 0, 0).take_seat(), "no work pending");
+        assert!(!scope(0, 0, 1).take_seat(), "no seat free");
+        assert!(
+            !scope(1, 1, 1).take_seat(),
+            "the work covered by a looking thread"
+        );
+        assert!(
+            scope(1, 1, 2).take_seat(),
+            "work beyond the looking threads"
+        );
+    }
 
     #[test]
     fn the_counts_return_to_rest_after_panics_and_callers_outside_the_pool() {
