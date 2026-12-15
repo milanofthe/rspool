@@ -1,31 +1,75 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="800" height="460" viewBox="0 0 800 460" role="img" aria-labelledby="title desc">
-  <title id="title">Nested sections in a four-thread pool</title>
-  <desc id="desc">The outer section runs two pieces. Each has a share of two threads and can split again into two pieces with one thread each.</desc>
-  <g fill="none" stroke-width="3">
-    <path stroke="#808080" d="M400 102V140M216 178V152Q216 140 228 140H572Q584 140 584 152V178"/>
-    <path stroke="#3b82f6" d="M216 248V294M124 340V306Q124 294 136 294H296Q308 294 308 306V340"/>
-    <path stroke="#06b6d4" d="M584 248V294M492 340V306Q492 294 504 294H664Q676 294 676 306V340"/>
-  </g>
-  <g stroke-width="3">
-    <rect x="40" y="34" width="720" height="68" fill="#808080" fill-opacity="0.08" stroke="#808080"/>
-    <g fill="#3b82f6" fill-opacity="0.08" stroke="#3b82f6">
-      <rect x="40" y="178" width="352" height="70"/>
-      <rect x="40" y="340" width="168" height="72"/>
-      <rect x="224" y="340" width="168" height="72"/>
+  <title id="title">Dispatch cost and nested sections on four threads</title>
+  <desc id="desc">With Dispatch::assumed(4), four equal pieces of 3 microseconds take an estimated 12, 9, 10 or 8 microseconds on one through four threads. Alone, the section uses four threads. Inside two concurrent outer pieces A and B, each section has two threads and runs two waves of work.</desc>
+  <g font-family="DejaVu Sans, Arial, sans-serif" font-size="19" font-weight="600" fill="#808080">
+    <text x="24" y="33">Threads</text>
+    <rect x="142" y="17" width="24" height="16" fill="#f59e0b"/>
+    <text x="176" y="33">Dispatch</text>
+    <rect x="309" y="17" width="24" height="16" fill="#3b82f6"/>
+    <text x="343" y="33">Work</text>
+    <text x="775" y="33" text-anchor="end">Estimated time</text>
+    <!-- Both plots use 46 pixels per microsecond. Each work block is one wave. -->
+    <g transform="translate(126 53)">
+      <g fill="#f59e0b">
+        <rect y="43" width="138" height="28"/>
+        <rect y="86" width="184" height="28"/>
+        <rect y="129" width="230" height="28"/>
+      </g>
+      <g fill="#3b82f6">
+        <path d="M0 0h552v28H0z M138 43h276v28H138z M184 86h276v28H184z M230 129h138v28H230z"/>
+      </g>
+      <path d="M138 0v28M276 0v28M414 0v28M276 43v28M322 86v28" stroke="#fff" stroke-opacity=".75" stroke-width="3"/>
+      <g font-family="Consolas, monospace" font-size="20">
+        <g text-anchor="middle">
+          <text x="-61" y="21">1</text>
+          <text x="-61" y="64">2</text>
+          <text x="-61" y="107">3</text>
+          <text x="-61" y="150">4</text>
+        </g>
+        <text x="566" y="21">12 &#181;s</text>
+        <text x="428" y="64">9 &#181;s</text>
+        <text x="474" y="107">10 &#181;s</text>
+        <text x="382" y="150">8 &#181;s</text>
+      </g>
+      <path d="M450 142l7 7 15-17" stroke="#22c55e" fill="none" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+      <text x="484" y="150">Alone</text>
     </g>
-    <g fill="#06b6d4" fill-opacity="0.08" stroke="#06b6d4">
-      <rect x="408" y="178" width="352" height="70"/>
-      <rect x="408" y="340" width="168" height="72"/>
-      <rect x="592" y="340" width="168" height="72"/>
+    <path d="M24 233H776" stroke="#808080" stroke-opacity=".4" stroke-width="2"/>
+    <text x="24" y="266">Thread</text>
+    <g font-family="Consolas, monospace" text-anchor="middle">
+      <text x="126" y="266">0</text>
+      <text x="264" y="266">3</text>
+      <text x="402" y="266">6</text>
+      <text x="540" y="266">9 &#181;s</text>
     </g>
-  </g>
-  <g font-family="DejaVu Sans, Arial, sans-serif" font-size="26" text-anchor="middle" fill="#808080">
-    <text x="400" y="77">Shared pool / 4 threads</text>
-    <text x="216" y="222">A / 2 threads</text>
-    <text x="584" y="222">B / 2 threads</text>
-    <text x="124" y="385">1 thread</text>
-    <text x="308" y="385">1 thread</text>
-    <text x="492" y="385">1 thread</text>
-    <text x="676" y="385">1 thread</text>
+    <text x="606" y="266">Nested share</text>
+    <g transform="translate(126 282)">
+      <path fill="#f59e0b" d="M0 0h138v30H0z M0 36h138v30H0z M0 84h138v30H0z M0 120h138v30H0z"/>
+      <path fill="#3b82f6" d="M138 0h276v30H138z M138 36h276v30H138z"/>
+      <path fill="#06b6d4" d="M138 84h276v30H138z M138 120h276v30H138z"/>
+      <path d="M276 0v30M276 36v30M276 84v30M276 120v30" stroke="#fff" stroke-opacity=".75" stroke-width="3"/>
+      <g font-family="Consolas, monospace" text-anchor="middle">
+        <text x="-61" y="22">1</text>
+        <text x="-61" y="58">2</text>
+        <text x="-61" y="106">3</text>
+        <text x="-61" y="142">4</text>
+        <g fill="#111">
+          <text x="207" y="22">A0</text>
+          <text x="207" y="58">A1</text>
+          <text x="345" y="22">A2</text>
+          <text x="345" y="58">A3</text>
+          <text x="207" y="106">B0</text>
+          <text x="207" y="142">B1</text>
+          <text x="345" y="106">B2</text>
+          <text x="345" y="142">B3</text>
+        </g>
+      </g>
+      <g fill="none" stroke-width="3">
+        <path d="M428 1h16v64h-16M444 33h16" stroke="#3b82f6"/>
+        <path d="M428 85h16v64h-16M444 117h16" stroke="#06b6d4"/>
+      </g>
+      <text x="480" y="40">A / 2 threads</text>
+      <text x="480" y="124">B / 2 threads</text>
+    </g>
   </g>
 </svg>
