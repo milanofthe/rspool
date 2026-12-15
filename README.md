@@ -6,7 +6,9 @@ A host lends a pool once; every parallel section in the code it calls, whatever 
 
 A section that is not worth a second thread runs on the calling thread without touching the pool. A section on `k` threads leaves its pieces' own sections their share of the pool, so nesting never oversubscribes it. Results never depend on how a section was scheduled.
 
-![In a four-thread pool, two outer pieces can each run a nested section on two threads.](figures/sections.svg)
+![Four threads give the shortest estimated time for one section. Two concurrent outer pieces each have a share of two threads.](figures/sections.svg)
+
+The outer pieces A and B each run a nested section with four 3-microsecond tasks. With `Dispatch::assumed(4)`, one section takes an estimated 8 microseconds alone or 9 microseconds alongside the other. Both estimates exclude the outer dispatch.
 
 Without a lent pool, sections run serially. Time comes from the clock of rsprobe; on targets without a clock (wasm32) and without a host clock, nothing is timed.
 
