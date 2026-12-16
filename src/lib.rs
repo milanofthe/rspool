@@ -65,6 +65,7 @@ mod held;
 mod here;
 mod memory;
 mod pool;
+mod process;
 mod ranges;
 mod rate;
 mod workers;
@@ -76,6 +77,7 @@ pub use here::{enter, join, scope};
 pub use memory::{MemoryBudget, MemoryUsage, Reservation};
 use pool::Once;
 pub use pool::{Job, Piece, Pool, Serial, Spawn, Task};
+pub use process::{available_memory, resident_memory};
 pub use ranges::{chunks_mut, map, map_init, map_owned, ranges, ranges_init, Disjoint};
 pub use rate::{Rate, Work};
 pub use workers::Workers;
@@ -294,6 +296,13 @@ pub fn run_width(n: usize, k: usize, f: &Piece<'_>) {
         }
         _ => section(n, 1, f, || ()),
     })
+}
+
+/// Run a section with at most `limit` threads from the current share.
+/// A limit of zero runs the section on the caller alone. The enclosing
+/// share is restored on return or panic.
+pub fn with_threads<R>(limit: usize, f: impl FnOnce() -> R) -> R {
+    with_lent(|lent| install_shared(lent, threads().min(limit.max(1)), f))
 }
 
 /// The threads of the lent pool this thread may use: all of them, or in a

@@ -14,6 +14,9 @@ categories = ["concurrency"]
 # only in a binary that enables `rsprobe/on`.
 rsprobe = { git = "https://github.com/milanofthe/rsprobe", rev = "ce0e29e", version = "0.1.0" }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+
 [lints.clippy]
 too_many_arguments = "allow"
 type_complexity = "allow"

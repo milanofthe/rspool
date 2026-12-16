@@ -64,3 +64,19 @@ fn an_independent_thread_rechecks_memory_after_a_release() {
         other.join().unwrap();
     });
 }
+
+#[test]
+fn the_worker_limit_respects_enclosing_sections_and_unwinds() {
+    let pool = std::sync::Arc::new(rspool::Workers::new(4).unwrap());
+    rspool::install(pool, || {
+        rspool::with_threads(2, || {
+            assert_eq!(rspool::threads(), 2);
+            rspool::run_width(4, 4, &|_| {
+                rspool::with_threads(4, || assert_eq!(rspool::threads(), 1))
+            });
+            let _ = std::panic::catch_unwind(|| rspool::with_threads(1, || panic!("stop")));
+            assert_eq!(rspool::threads(), 2);
+        });
+        assert_eq!(rspool::threads(), 4);
+    });
+}
