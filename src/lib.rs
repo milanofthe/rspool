@@ -57,6 +57,7 @@
 use std::cell::Cell;
 use std::sync::Arc;
 
+mod admission;
 pub mod background;
 pub mod constants;
 mod dispatch;
@@ -68,6 +69,7 @@ mod ranges;
 mod rate;
 mod workers;
 
+pub use admission::{MemoryGate, MemoryPermit, MemoryWait};
 pub use dispatch::Dispatch;
 pub use held::{held, hold};
 pub use here::{enter, join, scope};
