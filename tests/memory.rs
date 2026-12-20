@@ -55,3 +55,11 @@ fn an_interrupted_fill_releases_its_reservation() {
     assert!(result.is_err());
     assert_eq!(budget.usage().used, 1);
 }
+
+#[test]
+fn process_memory_queries_return_positive_values() {
+    let (rss, peak) = rspool::resident_memory();
+    assert!(rss > 0);
+    assert!(peak >= rss);
+    assert!(rspool::available_memory().is_some_and(|a| a > 0));
+}

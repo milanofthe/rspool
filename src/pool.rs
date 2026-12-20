@@ -77,17 +77,15 @@ pub(crate) fn queued<'s, R>(body: impl FnOnce(&dyn Spawn<'s>) -> R) -> R {
     })
 }
 
-pub(crate) struct Unfinished;
-
 pub(crate) enum Once<F, R> {
     Ready(F),
+    Empty,
     Done(std::thread::Result<R>),
 }
 
 impl<F, R> Once<F, R> {
     pub(crate) fn run(&mut self, call: impl FnOnce(F) -> R) {
-        let unfinished = Once::Done(Err(Box::new(Unfinished)));
-        *self = match std::mem::replace(self, unfinished) {
+        *self = match std::mem::replace(self, Once::Empty) {
             Once::Ready(f) => Once::Done(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
                 || call(f),
             ))),
@@ -100,6 +98,7 @@ impl<F, R> Once<F, R> {
             Once::Ready(f) => call(f),
             Once::Done(Ok(r)) => r,
             Once::Done(Err(p)) => std::panic::resume_unwind(p),
+            Once::Empty => unreachable!("finished before run completed"),
         }
     }
 }

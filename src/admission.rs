@@ -71,7 +71,7 @@ impl MemoryGate {
     ) -> Result<MemoryPermit<'_>, MemoryWait<'_>> {
         let mut live = lock_ignoring_poison(&self.live);
         let (resident, limit) = sample();
-        let used = live.jobs.iter().map(|j| j.0).sum::<u64>();
+        let used = live.jobs.iter().fold(0u64, |a, j| a.saturating_add(j.0));
         let ceiling = live.jobs.iter().fold(limit, |l, j| l.min(j.1));
         let outside = live.outside.max(resident.saturating_sub(used));
         let room = ceiling
@@ -96,7 +96,7 @@ impl MemoryGate {
             slots,
         };
         drop(live);
-        rsprobe::max!(DEBUG, "admitted_bytes", used + claim.0);
+        rsprobe::max!(DEBUG, "admitted_bytes", used.saturating_add(claim.0));
         rsprobe::max!(DEBUG, "concurrent_jobs", running);
         Ok(permit)
     }

@@ -103,12 +103,35 @@ enum Work {
 struct Shared {
     root: Arena,
     idle: Line<Idle>,
-    shutdown: AtomicBool,
+    shutdown: Line<AtomicBool>,
     spin: std::time::Duration,
     jobs: Mutex<VecDeque<crate::Job>>,
-    jobs_queued: AtomicUsize,
-    jobs_running: AtomicUsize,
+    jobs_queued: Line<AtomicUsize>,
+    jobs_running: Line<AtomicUsize>,
     jobs_at_once: usize,
+}
+
+struct Queue {
+    len: AtomicUsize,
+    entries: Mutex<VecDeque<Entry>>,
+}
+
+impl Queue {
+    fn new() -> Line<Queue> {
+        Line(Queue {
+            len: AtomicUsize::new(0),
+            entries: Mutex::new(VecDeque::new()),
+        })
+    }
+}
+
+fn spin_step(idle: &mut u32) {
+    *idle = idle.wrapping_add(1);
+    if idle.is_multiple_of(SPIN_YIELD_EVERY) {
+        std::thread::yield_now();
+    } else {
+        std::hint::spin_loop();
+    }
 }
 
 const OUTSIDE_QUEUE: usize = 0;
@@ -223,7 +246,7 @@ impl Link {
 #[repr(C)]
 struct Arena {
     link: Link,
-    queues: Box<[Mutex<VecDeque<Entry>>]>,
+    queues: Box<[Line<Queue>]>,
     slots: Box<[Line<Slot>]>,
     count: Line<Count>,
     parent: *const Arena,
@@ -246,7 +269,7 @@ unsafe impl Send for Arena {}
 unsafe impl Sync for Arena {}
 
 struct Idle {
-    spinning: AtomicUsize,
+    spinning: Line<AtomicUsize>,
     sleepers: AtomicUsize,
     woken: Mutex<usize>,
     wake: Condvar,
@@ -280,7 +303,7 @@ impl Arena {
     ) -> Arena {
         Arena {
             link: Link::new(Kind::Arena),
-            queues: (0..threads).map(|_| Mutex::new(VecDeque::new())).collect(),
+            queues: (0..threads).map(|_| Queue::new()).collect(),
             slots: (0..threads).map(|_| Slot::new()).collect(),
             count: Line(count),
             parent,
@@ -380,9 +403,27 @@ impl Arena {
         }
     }
 
+    fn blocked(&self) -> bool {
+        let mut at: *const Arena = self;
+        // SAFETY: every parent arena outlives its children (see `Arena`).
+        while let Some(a) = unsafe { at.as_ref() } {
+            if a.free_seats() == 0 {
+                return true;
+            }
+            at = a.parent;
+        }
+        false
+    }
+
     fn run_task(&self, sh: &Shared, task: Task<'static>, origin: Origin) {
+        struct Finish<'a>(&'a AtomicUsize);
+        impl Drop for Finish<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, SeqCst);
+            }
+        }
+        let _finish = Finish(&self.open);
         origin.run(|| catch(&self.panic, || task(&Tasks { sh, a: self })));
-        self.open.fetch_sub(1, SeqCst);
     }
 }
 
@@ -420,19 +461,26 @@ impl Shared {
     }
 
     fn push(&self, a: &Arena, e: Entry) {
-        lock_ignoring_poison(&a.queues[self.own()]).push_back(e);
+        let q = &a.queues[self.own()];
+        lock_ignoring_poison(&q.entries).push_back(e);
+        q.len.fetch_add(1, SeqCst);
         a.add(1, Part::Queued);
         self.wake_uncovered();
     }
 
     fn retract(&self, a: &Arena, job: Job) -> bool {
-        let mut q = lock_ignoring_poison(&a.queues[self.own()]);
+        let slot = &a.queues[self.own()];
+        if slot.len.load(SeqCst) == 0 {
+            return false;
+        }
+        let mut q = lock_ignoring_poison(&slot.entries);
         let at = q
             .iter()
             .rposition(|e| matches!(e, Entry::Side(j) if std::ptr::eq(j.data, job.data)));
         let found = at.and_then(|i| q.remove(i)).is_some();
         drop(q);
         if found {
+            slot.len.fetch_sub(1, SeqCst);
             a.add(-1, Part::Queued);
         }
         found
@@ -543,21 +591,23 @@ impl Shared {
         let own = self.own();
         let n = a.queues.len();
         let pop = |q: usize| {
-            if a.queued() <= 0 {
+            let slot = &a.queues[q];
+            if a.queued() <= 0 || slot.len.load(SeqCst) == 0 {
                 return None;
             }
             // https://github.com/milanofthe/rspool/issues/40 (1.4): a thief waits for a held lock.
-            let mut queue = lock_ignoring_poison(&a.queues[q]);
+            let mut queue = lock_ignoring_poison(&slot.entries);
             let e = match q == own {
                 true => queue.pop_back(),
                 false => queue.pop_front(),
             };
             drop(queue);
             let e = e?;
+            slot.len.fetch_sub(1, SeqCst);
             a.add(-1, Part::Queued);
             Some(Work::Entry(e))
         };
-        let seats_open = || a.seats_open() && (!waiting || a.free_seats() == 0 || self.uncovered());
+        let seats_open = || a.seats_open() && (!waiting || a.blocked() || self.uncovered());
         // https://github.com/milanofthe/rspool/issues/40 (1.4)
         pop(own)
             .or_else(|| (own + 1..n).chain(0..own).find_map(pop))
@@ -585,18 +635,31 @@ impl Shared {
     }
 
     unsafe fn serve(&self, arena: *const Arena, stop: &dyn Fn() -> bool) {
-        let looking = {
-            // SAFETY: a seat is held; this reference ends before it is given back.
+        struct ReturnSeat {
+            arena: *const Arena,
+            looking: bool,
+        }
+        impl Drop for ReturnSeat {
+            fn drop(&mut self) {
+                // SAFETY: the seat is held until this return.
+                unsafe { Arena::return_seat(self.arena, self.looking) };
+            }
+        }
+        let mut seat = ReturnSeat {
+            arena,
+            looking: false,
+        };
+        {
+            // SAFETY: a seat is held; this reference ends before `seat` drops.
             let c = unsafe { &*arena };
-            In::within(self, c, || {
+            seat.looking = In::within(self, c, || {
                 // SAFETY: the `Lent` of the scope's caller outlives the scope (see `Arena`).
-                crate::piece(unsafe { c.lent.as_ref() }, c.share, || {
+                crate::install_shared(unsafe { c.lent.as_ref() }, c.share, || {
                     self.take(c, false, stop)
                 })
-            })
-        };
-        // SAFETY: the seat is still held.
-        unsafe { Arena::return_seat(arena, looking) };
+            });
+        }
+        drop(seat);
         self.wake_uncovered();
     }
 
@@ -627,12 +690,7 @@ impl Shared {
                             break;
                         }
                     }
-                    idle += 1;
-                    if idle.is_multiple_of(SPIN_YIELD_EVERY) {
-                        std::thread::yield_now();
-                    } else {
-                        std::hint::spin_loop();
-                    }
+                    spin_step(&mut idle);
                 }
             }
         }
@@ -690,13 +748,21 @@ impl Shared {
     }
 
     fn job_due(&self) -> bool {
-        self.jobs_running.load(SeqCst) < self.jobs_at_once && self.jobs_queued.load(SeqCst) > 0
+        let running = self.jobs_running.load(SeqCst);
+        let queued = self.jobs_queued.load(SeqCst);
+        let want = self.jobs_at_once.min(running.saturating_add(queued));
+        running + self.idle.spinning.load(SeqCst) < want
     }
 
     fn run_job(&self, job: crate::Job) {
+        struct Finish<'a>(&'a AtomicUsize);
+        impl Drop for Finish<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, SeqCst);
+            }
+        }
+        let _finish = Finish(&self.jobs_running);
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
-        self.jobs_running.fetch_sub(1, SeqCst);
-        self.wake(|| self.job_due());
     }
 
     fn wait_until(&self, a: &Arena, done: impl Fn() -> bool) {
@@ -734,6 +800,7 @@ impl Shared {
         self.idle.spinning.fetch_add(1, SeqCst);
         loop {
             if self.shutdown.load(SeqCst) {
+                self.idle.spinning.fetch_sub(1, SeqCst);
                 while let Some(job) = self.take_job() {
                     self.run_job(job);
                 }
@@ -751,16 +818,12 @@ impl Shared {
                 self.stop_looking();
                 self.run_job(job);
                 self.idle.spinning.fetch_add(1, SeqCst);
+                self.wake(|| self.job_due());
                 since = rsprobe::Instant::now();
                 continue;
             }
             if since.elapsed() < self.spin {
-                idle += 1;
-                if idle.is_multiple_of(SPIN_YIELD_EVERY) {
-                    std::thread::yield_now();
-                } else {
-                    std::hint::spin_loop();
-                }
+                spin_step(&mut idle);
                 continue;
             }
             if self.sleep() {
@@ -775,7 +838,18 @@ type Panic = Mutex<Option<Box<dyn std::any::Any + Send>>>;
 
 fn catch(slot: &Panic, f: impl FnOnce()) {
     if let Err(p) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
-        lock_ignoring_poison(slot).get_or_insert(p);
+        let rejected = {
+            let mut guard = lock_ignoring_poison(slot);
+            if guard.is_none() {
+                *guard = Some(p);
+                None
+            } else {
+                Some(p)
+            }
+        };
+        if let Some(p) = rejected {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(p)));
+        }
     }
 }
 
@@ -824,10 +898,17 @@ impl Section<'_> {
     }
 
     unsafe fn help(section: *const Section<'static>) {
-        // SAFETY: a section whose seat this helper holds, so it lives until this helper's increment of `left`, the last touch (see `Shared::seat`).
+        // SAFETY: a section whose seat this helper holds, so it lives until the increment of `left`, the last touch (see `Shared::seat`).
+        let left = unsafe { &(*section).left };
+        struct Leave<'a>(&'a AtomicUsize);
+        impl Drop for Leave<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, SeqCst);
+            }
+        }
+        let _leave = Leave(left);
         let section = unsafe { &*section };
         In::run(section.issuer, || section.origin.run(|| section.take()));
-        section.left.fetch_add(1, SeqCst);
     }
 }
 
@@ -847,10 +928,18 @@ impl SideJob<'_> {
     }
 
     unsafe fn run(data: *const ()) {
+        let job = data as *const SideJob<'_>;
         // SAFETY: `data` is a `SideJob` that its `join` waits for, so it lives until `done` is set, the last touch.
-        let job = unsafe { &*(data as *const SideJob<'_>) };
+        let done = unsafe { &(*job).done };
+        struct Finish<'a>(&'a AtomicBool);
+        impl Drop for Finish<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, SeqCst);
+            }
+        }
+        let _finish = Finish(done);
+        let job = unsafe { &*job };
         In::run(job.issuer, || job.origin.run(|| job.call_once()));
-        job.done.store(true, SeqCst);
     }
 }
 
@@ -887,16 +976,16 @@ impl Workers {
         let shared = Arc::new(Shared {
             root,
             idle: Line(Idle {
-                spinning: AtomicUsize::new(0),
+                spinning: Line(AtomicUsize::new(0)),
                 sleepers: AtomicUsize::new(0),
                 woken: Mutex::new(0),
                 wake: Condvar::new(),
             }),
-            shutdown: AtomicBool::new(false),
+            shutdown: Line(AtomicBool::new(false)),
             spin,
             jobs: Mutex::new(VecDeque::new()),
-            jobs_queued: AtomicUsize::new(0),
-            jobs_running: AtomicUsize::new(0),
+            jobs_queued: Line(AtomicUsize::new(0)),
+            jobs_running: Line(AtomicUsize::new(0)),
             jobs_at_once: (threads / BACKGROUND_SHARE).max(1),
         });
         let mut w = Workers {
@@ -952,6 +1041,39 @@ impl Pool for Workers {
             origin: Origin::here(),
         };
         let slot = sh.publish(a, Link::of(&section), helpers);
+        struct CloseSection<'a> {
+            sh: &'a Shared,
+            a: &'a Arena,
+            slot: &'a Slot,
+            section: &'a Section<'a>,
+            helpers: usize,
+            closed: bool,
+        }
+        impl CloseSection<'_> {
+            fn close_and_wait(&mut self) {
+                if self.closed {
+                    return;
+                }
+                self.closed = true;
+                let taken = self.sh.close(self.a, self.slot, self.section, self.helpers);
+                self.sh.wait_until(self.a, || {
+                    self.slot.readers.load(SeqCst) == 0 && self.section.left.load(SeqCst) == taken
+                });
+            }
+        }
+        impl Drop for CloseSection<'_> {
+            fn drop(&mut self) {
+                self.close_and_wait();
+            }
+        }
+        let mut close = CloseSection {
+            sh,
+            a,
+            slot,
+            section: &section,
+            helpers,
+            closed: false,
+        };
         section.take();
         let mut wait_start_if_recorded = None;
         rsprobe::time!(DEBUG, "wait", {
@@ -962,10 +1084,8 @@ impl Pool for Workers {
             section.next.load(SeqCst) >= n,
             "a piece is left for a helper"
         );
-        let taken = sh.close(a, slot, &section, helpers);
-        sh.wait_until(a, || {
-            slot.readers.load(SeqCst) == 0 && section.left.load(SeqCst) == taken
-        });
+        close.close_and_wait();
+        drop(close);
         if let Some(t) = wait_start_if_recorded {
             rsprobe::time!(DEBUG, "wait", t.elapsed().as_nanos());
         }
@@ -992,13 +1112,37 @@ impl Pool for Workers {
             run: SideJob::run,
         };
         sh.push(arena, Entry::Side(job));
+        struct WaitSide<'a> {
+            sh: &'a Shared,
+            arena: &'a Arena,
+            side_done: &'a AtomicBool,
+            job: Job,
+            done: bool,
+        }
+        impl Drop for WaitSide<'_> {
+            fn drop(&mut self) {
+                if !self.done && !self.sh.retract(self.arena, self.job) {
+                    self.sh
+                        .wait_until(self.arena, || self.side_done.load(SeqCst));
+                }
+            }
+        }
+        let mut wait = WaitSide {
+            sh,
+            arena,
+            side_done: &side.done,
+            job,
+            done: false,
+        };
         let first: Panic = Mutex::new(None);
         catch(&first, a);
+        wait.done = true;
         if sh.retract(arena, job) {
             side.call_once();
         } else {
             sh.wait_until(arena, || side.done.load(SeqCst));
         }
+        drop(wait);
         resume(first);
         resume(side.panic);
     }
@@ -1025,6 +1169,33 @@ impl Pool for Workers {
         );
         let slot = sh.publish(parent, Link::of(&arena), 0);
         arena.open.store(1, SeqCst);
+        struct CloseArena<'a> {
+            sh: &'a Shared,
+            arena: &'a Arena,
+            slot: &'a Slot,
+            seats: u64,
+            body_open: bool,
+        }
+        impl Drop for CloseArena<'_> {
+            fn drop(&mut self) {
+                if self.body_open {
+                    self.arena.open.fetch_sub(1, SeqCst);
+                }
+                self.sh
+                    .wait_until(self.arena, || self.arena.open.load(SeqCst) == 0);
+                self.sh.unlink(self.slot, Link::of(self.arena));
+                self.sh.wait_until(self.arena, || {
+                    self.slot.readers.load(SeqCst) == 0 && self.arena.free_seats() == self.seats
+                });
+            }
+        }
+        let mut close = CloseArena {
+            sh,
+            arena: &arena,
+            slot,
+            seats,
+            body_open: true,
+        };
         In::within(sh, &arena, || {
             let tasks = Tasks { sh, a: &arena };
             let spawn: &dyn Spawn<'static> = &tasks;
@@ -1033,14 +1204,12 @@ impl Pool for Workers {
                 unsafe { std::mem::transmute::<&dyn Spawn<'static>, &dyn Spawn<'s>>(spawn) };
             crate::piece(None, width, || {
                 catch(&arena.panic, || body(spawn));
+                close.body_open = false;
                 arena.open.fetch_sub(1, SeqCst);
                 sh.wait_until(&arena, || arena.open.load(SeqCst) == 0);
             });
         });
-        sh.unlink(slot, Link::of(&arena));
-        sh.wait_until(&arena, || {
-            slot.readers.load(SeqCst) == 0 && arena.free_seats() == seats
-        });
+        drop(close);
         resume(arena.panic);
     }
 
@@ -1180,10 +1349,40 @@ mod tests {
             .root
             .queues
             .iter()
-            .all(|q| lock_ignoring_poison(q).is_empty()));
+            .all(|q| q.len.load(SeqCst) == 0 && lock_ignoring_poison(&q.entries).is_empty()));
         assert_eq!(sh.idle.spinning.load(SeqCst), 0, "spinning");
         assert_eq!(*lock_ignoring_poison(&sh.idle.woken), 0, "woken");
         assert_eq!(sh.jobs_queued.load(SeqCst), 0, "jobs queued");
         assert_eq!(sh.jobs_running.load(SeqCst), 0, "jobs running");
+    }
+
+    #[test]
+    fn panicking_drop_of_a_second_panic_payload_is_contained() {
+        struct Bomb;
+        impl Drop for Bomb {
+            fn drop(&mut self) {
+                panic!("drop of rejected payload");
+            }
+        }
+        let w = Workers::with_spin(3, std::time::Duration::ZERO).unwrap();
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            w.run_width(6, 3, &|_| std::panic::panic_any(Bomb));
+        }));
+        assert!(res.is_err());
+        let _ = catch_unwind(AssertUnwindSafe(|| drop(res)));
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            w.scope(3, &mut |s: &dyn Spawn<'_>| {
+                for _ in 0..4 {
+                    s.spawn(Box::new(|_: &dyn Spawn<'_>| std::panic::panic_any(Bomb)));
+                }
+            });
+        }));
+        assert!(res.is_err());
+        let _ = catch_unwind(AssertUnwindSafe(|| drop(res)));
+        let sum = AtomicUsize::new(0);
+        w.run_width(8, 3, &|i| {
+            sum.fetch_add(i, SeqCst);
+        });
+        assert_eq!(sum.load(SeqCst), 28);
     }
 }
