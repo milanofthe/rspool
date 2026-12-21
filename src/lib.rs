@@ -262,7 +262,7 @@ pub(crate) fn own_share() -> usize {
 }
 
 pub(crate) fn piece<R>(lent: Option<&Lent>, inner: usize, f: impl FnOnce() -> R) -> R {
-    with_lent(|here| install_shared(here.or(lent), inner, f))
+    with_lent(|here| install_shared(lent.or(here), inner, f))
 }
 
 pub(crate) fn with_dispatch<R>(f: impl FnOnce(&Dispatch) -> R) -> R {
@@ -302,7 +302,12 @@ pub fn run_width(n: usize, k: usize, f: &Piece<'_>) {
 /// A limit of zero runs the section on the caller alone. The enclosing
 /// share is restored on return or panic.
 pub fn with_threads<R>(limit: usize, f: impl FnOnce() -> R) -> R {
-    with_lent(|lent| install_shared(lent, threads().min(limit.max(1)), f))
+    let limit = limit.max(1);
+    let next = match own_share() {
+        WHOLE_POOL => limit,
+        s => s.min(limit),
+    };
+    with_lent(|lent| install_shared(lent, next, f))
 }
 
 /// The threads of the lent pool this thread may use: all of them, or in a

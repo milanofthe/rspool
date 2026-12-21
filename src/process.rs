@@ -38,15 +38,46 @@ mod platform {
         limit.saturating_sub(current.saturating_sub(reclaimable))
     }
 
+    fn cgroup_v2_relpath(proc_cgroup: &str) -> Option<&str> {
+        proc_cgroup
+            .lines()
+            .find_map(|line| line.strip_prefix("0::"))
+            .map(str::trim)
+    }
+
+    fn cgroup_remaining(dir: &std::path::Path) -> Option<u64> {
+        let read = |file: &str| read_to_string(dir.join(file)).ok();
+        let bytes = |file: &str| read(file)?.trim().parse::<u64>().ok();
+        let limit = bytes("memory.max")?;
+        let used = bytes("memory.current")?;
+        Some(remaining(
+            limit,
+            used,
+            &read("memory.stat").unwrap_or_default(),
+        ))
+    }
+
     pub(super) fn available() -> Option<u64> {
         let host = read_to_string("/proc/meminfo")
             .ok()
             .and_then(|s| kib(&s, "MemAvailable:"));
-        let read = |file: &str| read_to_string(format!("/sys/fs/cgroup/{file}")).ok();
-        let bytes = |file: &str| read(file)?.trim().parse::<u64>().ok();
-        let group = bytes("memory.max")
-            .zip(bytes("memory.current"))
-            .map(|(limit, used)| remaining(limit, used, &read("memory.stat").unwrap_or_default()));
+        let root = std::path::Path::new("/sys/fs/cgroup");
+        let rel = read_to_string("/proc/self/cgroup")
+            .ok()
+            .and_then(|s| cgroup_v2_relpath(&s).map(str::to_string));
+        let mut dir = match rel.as_deref() {
+            Some(p) => root.join(p.trim_start_matches('/')),
+            None => root.to_path_buf(),
+        };
+        let mut group: Option<u64> = None;
+        loop {
+            if let Some(rem) = cgroup_remaining(&dir) {
+                group = Some(group.map_or(rem, |g| g.min(rem)));
+            }
+            if dir == root || !dir.pop() {
+                break;
+            }
+        }
         host.zip(group).map(|(h, g)| h.min(g)).or(host).or(group)
     }
 
@@ -54,6 +85,10 @@ mod platform {
     fn only_inactive_file_pages_are_reclaimable() {
         assert_eq!(remaining(100, 80, "file 32\ninactive_file 12\n"), 32);
         assert_eq!(remaining(100, 130, ""), 0);
+        assert_eq!(
+            cgroup_v2_relpath("0::/system.slice/job.scope\n"),
+            Some("/system.slice/job.scope")
+        );
     }
 }
 
@@ -151,12 +186,7 @@ mod platform {
             }
             let m = info.assume_init();
             let page = u64::try_from(libc::sysconf(libc::_SC_PAGESIZE)).ok()?;
-            Some(
-                (u64::from(m.free_count)
-                    + u64::from(m.inactive_count)
-                    + u64::from(m.purgeable_count))
-                    * page,
-            )
+            Some((u64::from(m.free_count) + u64::from(m.inactive_count)) * page)
         }
     }
 }

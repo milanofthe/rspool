@@ -32,10 +32,10 @@ pub fn hold(threads: usize) -> std::io::Result<()> {
 /// The pool held, after holding one of `threads` workers if none is.
 pub fn held(threads: usize) -> std::io::Result<Arc<dyn Pool>> {
     let mut held = lock_ignoring_poison(&HELD);
-    let pool = match held.as_ref() {
-        Some(pool) => Arc::clone(pool),
-        None => build(threads)?,
-    };
+    if let Some(pool) = held.as_ref() {
+        return Ok(Arc::clone(pool));
+    }
+    let pool = build(threads)?;
     *held = Some(Arc::clone(&pool));
     Ok(pool)
 }

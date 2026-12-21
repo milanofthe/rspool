@@ -33,6 +33,7 @@ pub fn ranges_init<S>(
     f: impl Fn(&mut S, Range<usize>) + Sync,
 ) {
     if n == 0 {
+        crate::counted(1);
         return;
     }
     let time = work.time();
@@ -42,16 +43,19 @@ pub fn ranges_init<S>(
         crate::counted(1);
         return;
     }
-    let len = n.div_ceil(crate::with_dispatch(|d| d.ranges(time, n, k)));
-    let next = AtomicUsize::new(0);
+    let parts = crate::with_dispatch(|d| d.ranges(time, n, k)).clamp(1, n);
+    let (base, rem) = (n / parts, n % parts);
+    let next = crate::Line(AtomicUsize::new(0));
     crate::run_width(k, k, &|_| {
         let mut state = None;
         loop {
-            let start = next.fetch_add(len, Relaxed);
-            if start >= n {
+            let part = next.fetch_add(1, Relaxed);
+            if part >= parts {
                 return;
             }
-            f(state.get_or_insert_with(&init), start..(start + len).min(n));
+            let start = part * base + part.min(rem);
+            let len = base + usize::from(part < rem);
+            f(state.get_or_insert_with(&init), start..start + len);
         }
     });
 }

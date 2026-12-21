@@ -247,3 +247,18 @@ fn a_panic_in_map_owned_reaches_the_caller_and_drops_no_item_twice() {
     one(f64::INFINITY);
     lent(3, Dispatch::free(3), || one(f64::INFINITY));
 }
+
+#[test]
+fn ranges_distribute_remainder_across_all_parts() {
+    let seen = std::sync::Mutex::new(Vec::new());
+    lent(4, Dispatch::free(4), || {
+        rspool::ranges(5, Work::ns(f64::INFINITY), |r| {
+            assert!(!r.is_empty());
+            seen.lock().unwrap().push(r);
+        });
+    });
+    let mut seen = seen.into_inner().unwrap();
+    seen.sort_by_key(|r| r.start);
+    assert_eq!(seen.len(), 5);
+    assert_eq!(seen.iter().map(|r| r.len()).sum::<usize>(), 5);
+}
