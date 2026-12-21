@@ -12,7 +12,7 @@ categories = ["concurrency"]
 [dependencies]
 # Carries the caller's scope into the tasks and counts the sections; records
 # only in a binary that enables `rsprobe/on`.
-rsprobe = { git = "https://github.com/milanofthe/rsprobe", rev = "b7cf6d7", version = "0.1.0" }
+rsprobe = { git = "https://github.com/milanofthe/rsprobe", rev = "e8fd252", version = "0.1.0" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
